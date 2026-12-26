@@ -1,19 +1,21 @@
 import Foundation
 
 public struct JSONPathEvaluator: Sendable {
-    private enum Selector: Equatable {
+    private enum Selector: Equatable, Sendable {
         case key(String)
         case index(Int)
         case wildcard
     }
 
-    private enum Segment: Equatable {
+    private enum Segment: Equatable, Sendable {
         case child(Selector)
         case recursive(Selector)
         case union([Selector])
         case slice(start: Int?, end: Int?, step: Int)
         case filter(String)
     }
+
+    private static let parsedPathCache = BoundedLRUCache<String, [Segment]>(capacity: 512)
 
     public init() {}
 
@@ -88,6 +90,9 @@ public struct JSONPathEvaluator: Sendable {
     }
 
     private func parse(_ path: String) throws -> [Segment] {
+        if let cached = Self.parsedPathCache.value(forKey: path) {
+            return cached
+        }
         let rule = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard rule.first == "$" else {
             throw RuleEngineError.malformedRule(rule: path, detail: "JSONPath 必须以 $ 开始")
@@ -126,6 +131,7 @@ public struct JSONPathEvaluator: Sendable {
                 )
             }
         }
+        Self.parsedPathCache.insert(segments, forKey: path)
         return segments
     }
 
@@ -134,6 +140,9 @@ public struct JSONPathEvaluator: Sendable {
         from start: String.Index,
         original: String
     ) throws -> (selector: Selector, next: String.Index) {
+        guard start < rule.endIndex else {
+            throw RuleEngineError.malformedRule(rule: original, detail: "JSONPath 属性名不能为空")
+        }
         if rule[start] == "*" {
             return (.wildcard, rule.index(after: start))
         }
@@ -197,10 +206,10 @@ public struct JSONPathEvaluator: Sendable {
             return .filter(predicate)
         }
         if content == "*" { return .child(.wildcard) }
-        if content.contains(":") {
+        if containsUnquotedColon(content) {
             let values = content.split(separator: ":", omittingEmptySubsequences: false)
             guard (2 ... 3).contains(values.count),
-                  let step = values.count == 3 ? Int(values[2]) : 1,
+                  let step = (values.count == 3 && !values[2].isEmpty) ? Int(values[2]) : 1,
                   step != 0 else {
                 throw RuleEngineError.malformedRule(rule: original, detail: "JSONPath slice 格式无效")
             }
@@ -213,6 +222,25 @@ public struct JSONPathEvaluator: Sendable {
         let parts = splitCommaSeparated(content)
         let selectors = try parts.map { try parseSelector($0, original: original) }
         return selectors.count == 1 ? .child(selectors[0]) : .union(selectors)
+    }
+
+    private func containsUnquotedColon(_ content: String) -> Bool {
+        var quote: Character?
+        var escaped = false
+        for character in content {
+            if escaped {
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else if let activeQuote = quote {
+                if character == activeQuote { quote = nil }
+            } else if character == "\"" || character == "'" {
+                quote = character
+            } else if character == ":" {
+                return true
+            }
+        }
+        return false
     }
 
     private func splitCommaSeparated(_ content: String) -> [String] {

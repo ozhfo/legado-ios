@@ -68,6 +68,7 @@ struct FileManagementView: View {
     @State private var query = ""
     @State private var sortBySize = false
     @State private var importsFile = false
+    @State private var pendingImportReview: [LocalBookImportFile] = []
     @State private var confirmsPartialExport = false
     @State private var selecting = false
     @State private var selection = Set<URL>()
@@ -79,7 +80,7 @@ struct FileManagementView: View {
     private var networkBooks: [Book] {
         library.books.filter { $0.origin != "local" && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
     }
-    private func book(for url: URL) -> Book? { localBooks.first { $0.bookUrl == url.absoluteString } }
+    private func book(for url: URL) -> Book? { library.managedLocalBook(matching: url) }
     private func filename(for url: URL) -> String {
         guard let book = book(for: url), !book.originName.isEmpty else { return url.lastPathComponent }
         return book.originName
@@ -92,8 +93,8 @@ struct FileManagementView: View {
             }
     }
     private var missingBooks: [Book] {
-        let available = Set(model.files.map(\.url.absoluteString))
-        return localBooks.filter { !available.contains($0.bookUrl) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
+        let matched = Set(model.files.compactMap { library.managedLocalBook(matching: $0.url)?.bookUrl })
+        return localBooks.filter { !matched.contains($0.bookUrl) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
     }
 
     private var fileList: some View {
@@ -126,7 +127,7 @@ struct FileManagementView: View {
                     Button("完成") { selecting = false; selection.removeAll() }
                 } else {
                     Menu {
-                        Button("导入 TXT / EPUB", systemImage: "square.and.arrow.down") { importsFile = true }
+                        Button("导入本地书 / 漫画", systemImage: "square.and.arrow.down") { importsFile = true }
                         if tab == 0 {
                             Button("选择文件", systemImage: "checkmark.circle") { selecting = true }
                                 .disabled(displayedFiles.isEmpty)
@@ -164,21 +165,42 @@ struct FileManagementView: View {
     private var importAndRenameView: some View {
         fileList
         .readingLocalBookFileImporter(isPresented: $importsFile) { files in
-            Task { await model.importFiles(files, library: library) }
+            if files.count >= 2 && files.allSatisfy({ LocalBookService.isComicArchive($0.url) }) {
+                pendingImportReview = files
+            } else {
+                Task { await model.importFiles(files, library: library) }
+            }
         } onError: { error in
             model.errorMessage = error.localizedDescription
         }
-        .alert("重命名文件", isPresented: Binding(get: { renameURL != nil }, set: { if !$0 { renameURL = nil } }), presenting: renameURL) { url in
-            TextField("文件名", text: $newName)
-            Button("取消", role: .cancel) { renameURL = nil }
-            Button("保存") {
-                let name = newName
+        .sheet(isPresented: Binding(
+            get: { !pendingImportReview.isEmpty },
+            set: { if !$0 { pendingImportReview = [] } }
+        )) {
+            LocalBookImportReviewView(files: pendingImportReview) {
+                pendingImportReview = []
+                if let err = library.errorMessage {
+                    model.errorMessage = err
+                    library.clearError()
+                }
+                Task { await model.reload(library) }
+            }
+            .environmentObject(library)
+        }
+        .readingTextInputAlert(
+            "重命名文件",
+            isPresented: Binding(get: { renameURL != nil }, set: { if !$0 { renameURL = nil } }),
+            placeholder: "文件名",
+            text: $newName,
+            message: "保留原文件格式，书架中的书名、书签和阅读进度不变。",
+            confirmTitle: "保存",
+            onCancel: { renameURL = nil },
+            onConfirm: { name in
+                guard let url = renameURL else { return }
                 renameURL = nil
                 Task { await model.run(library) { try await library.renameLocalFile(at: url, to: name) } }
             }
-        } message: { _ in
-            Text("保留原文件格式，书架中的书名、书签和阅读进度不变。")
-        }
+        )
     }
 
     private var deletionView: some View {
@@ -235,12 +257,13 @@ struct FileManagementView: View {
     @ViewBuilder private var localFilesSection: some View {
         Section {
             ReadingLabeledContent("本地文件", value: "\(model.files.count) 个")
-            ReadingLabeledContent("占用空间", value: ByteCountFormatter.string(fromByteCount: model.files.reduce(0) { $0 + $1.bytes }, countStyle: .file))
+            ReadingLabeledContent("占用空间", value: model.files.reduce(0) { $0 + $1.bytes }.formatted(.readingFileSize))
         }
         Section("文件") {
             if displayedFiles.isEmpty {
-                ReadingUnavailableView(query.isEmpty ? "还没有本地文件" : "没有匹配的文件", systemImage: "doc.text", description: Text("可从系统“文件”导入 TXT 或 EPUB，文件会复制到应用中。"))
-                Button("导入 TXT / EPUB", systemImage: "plus") { importsFile = true }
+                ReadingUnavailableView(query.isEmpty ? "还没有本地文件" : "没有匹配的文件", systemImage: "doc.text", description: Text("可从系统“文件”导入 TXT、EPUB 或 CBZ / ZIP 漫画包，文件会复制到应用中。"))
+                Button("导入本地书 / 漫画", systemImage: "plus") { importsFile = true }
+                    .foregroundStyle(ReadingTheme.accent)
             }
             ForEach(displayedFiles) { file in
                 Group {
@@ -308,7 +331,7 @@ struct FileManagementView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(filename(for: file.url)).foregroundStyle(.primary).lineLimit(2)
                 HStack(spacing: 8) {
-                    Text(ByteCountFormatter.string(fromByteCount: file.bytes, countStyle: .file))
+                    Text(file.bytes.formatted(.readingFileSize))
                     if let modified = file.modified { Text(modified, style: .date) }
                 }.font(.caption).foregroundStyle(.secondary)
                 if let book = book(for: file.url) {

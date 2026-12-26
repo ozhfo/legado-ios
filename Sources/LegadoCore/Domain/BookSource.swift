@@ -94,7 +94,7 @@ public struct BookSource: Codable, Hashable, Identifiable, Sendable {
         concurrentRate = try values.decodeIfPresent(String.self, forKey: .concurrentRate)
         header = try values.decodeIfPresent(String.self, forKey: .header)
         loginUrl = try values.decodeIfPresent(String.self, forKey: .loginUrl)
-        loginUi = try values.decodeIfPresent(String.self, forKey: .loginUi)
+        loginUi = try values.decodeIfPresent(JSONValue.self, forKey: .loginUi)?.stringValue
         loginCheckJs = try values.decodeIfPresent(String.self, forKey: .loginCheckJs)
         coverDecodeJs = try values.decodeIfPresent(String.self, forKey: .coverDecodeJs)
         bookSourceComment = try values.decodeIfPresent(String.self, forKey: .bookSourceComment)
@@ -220,31 +220,37 @@ public extension BookSource {
     }
 }
 
-private extension KeyedDecodingContainer {
-    func decodeFlexible<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T? {
+extension KeyedDecodingContainer {
+    fileprivate func decodeFlexible<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T? {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
-        if let value = try? decode(T.self, forKey: key) {
-            return value
+        if let array = try? decode([JSONValue].self, forKey: key) {
+            if array.isEmpty { return nil }
+            throw DecodingError.typeMismatch(
+                T.self,
+                .init(codingPath: codingPath + [key], debugDescription: "规则字段不能为非空数组")
+            )
         }
-        let json = try decode(String.self, forKey: key)
-        guard !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let data = json.data(using: .utf8) else {
-            return nil
+        if let json = try? decode(String.self, forKey: key) {
+            guard !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let data = json.data(using: .utf8) else {
+                return nil
+            }
+            return try JSONDecoder().decode(T.self, from: data)
         }
-        return try JSONDecoder().decode(T.self, from: data)
+        return try decode(T.self, forKey: key)
     }
 
     func decodeLossyBool(forKey key: Key) throws -> Bool? {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
         if let value = try? decode(Bool.self, forKey: key) { return value }
         if let value = try? decode(Int.self, forKey: key) { return value != 0 }
-        let value = try decode(String.self, forKey: key).lowercased()
+        let value = try decode(String.self, forKey: key).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if ["true", "1", "yes"].contains(value) { return true }
         if ["false", "0", "no"].contains(value) { return false }
         return nil
     }
 
-    func decodeLossyInt(forKey key: Key) throws -> Int? {
+    fileprivate func decodeLossyInt(forKey key: Key) throws -> Int? {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
         if let value = try? decode(Int.self, forKey: key) { return value }
         return Int(try decode(String.self, forKey: key))
@@ -253,6 +259,19 @@ private extension KeyedDecodingContainer {
     func decodeLossyInt64(forKey key: Key) throws -> Int64? {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
         if let value = try? decode(Int64.self, forKey: key) { return value }
-        return Int64(try decode(String.self, forKey: key))
+        return Int64(try decode(String.self, forKey: key).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+
+
+extension BookSource {
+    var offersLogin: Bool { [loginUi, loginUrl].contains { $0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false } }
+
+    var loginScript: String? {
+        guard let raw = loginUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("@js:") { return String(raw.dropFirst(4)) }
+        if raw.hasPrefix("<js>"), raw.hasSuffix("</js>") { return String(raw.dropFirst(4).dropLast(5)) }
+        let tokens = ["function ", "function(", "=>", "java.", "source.", "var ", "const ", "let "]
+        return tokens.contains(where: raw.contains) && !raw.hasPrefix("http") ? raw : nil
     }
 }

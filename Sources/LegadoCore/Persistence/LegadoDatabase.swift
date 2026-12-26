@@ -17,7 +17,7 @@ public enum LegadoDatabaseError: Error, LocalizedError, Sendable {
 }
 
 public actor LegadoDatabase {
-    public static let schemaVersion: Int32 = 7
+    public static let schemaVersion: Int32 = 8
 
     // SQLite is opened with FULLMUTEX and every operational access remains
     // actor-isolated. `nonisolated(unsafe)` only permits closing the handle
@@ -58,9 +58,84 @@ public actor LegadoDatabase {
             .appendingPathComponent("Legado/legado.sqlite3")
     }
 
+    private static let sharedLock = NSLock()
+    nonisolated(unsafe) private static var sharedInstances: [String: LegadoDatabase] = [:]
+
+    /// Reuse one SQLite handle per path inside the app to avoid redundant WAL/migration
+    /// setup and cross-connection lock contention. Tests may still open independent handles
+    /// directly via `init(url:)`.
+    public static func shared(url: URL = defaultURL()) throws -> LegadoDatabase {
+        let key = url.standardizedFileURL.path
+        sharedLock.lock()
+        defer { sharedLock.unlock() }
+        if let existing = sharedInstances[key] { return existing }
+        let created = try LegadoDatabase(url: url)
+        sharedInstances[key] = created
+        return created
+    }
+
     public func compact() throws {
         try Self.execute(handle, "PRAGMA wal_checkpoint(TRUNCATE)")
         try Self.execute(handle, "VACUUM")
+    }
+
+    public func librarySnapshot(legacyRulesURL: URL) throws -> LibrarySnapshot {
+        var value = LibrarySnapshot()
+        try transaction(readOnly: true) {
+            value.books = try loadBooks()
+            value.sources = try loadBookSources()
+            value.groups = try loadBookGroups()
+            value.bookmarks = try loadBookmarks()
+            value.records = try loadReadRecords()
+            value.searchKeywords = try loadSearchKeywords(order: .lastUseTime)
+            value.rssSources = try loadRssSources()
+            value.rssStars = try loadRssStars()
+            value.rssReadRecords = try loadRssReadRecords()
+            value.txtRules = try loadTxtTocRules()
+            value.tts = try loadHttpTTS()
+            value.subscriptions = try loadRuleSubs()
+            value.keyboardAssists = try loadKeyboardAssists()
+            value.replaceRules = try storedRules(legacyURL: legacyRulesURL)
+            for book in value.books { value.chapters[book.id] = try loadChapters(bookURL: book.id) }
+        }
+        return value
+    }
+
+    /// Check the original snapshot inside the write transaction so restoring cannot overwrite concurrent edits.
+    public func applyLibrarySnapshot(_ value: LibrarySnapshot, expected: LibrarySnapshot, legacyRulesURL: URL) throws {
+        _ = try value.validated()
+        defer { lastDirectory = nil }
+        try transaction {
+            guard try librarySnapshot(legacyRulesURL: legacyRulesURL) == expected else { throw LibraryBackupError.changed }
+            let retainedBooks = Set(value.books.map(\.id))
+            for old in expected.books where !retainedBooks.contains(old.id) {
+                try executeBound("DELETE FROM books WHERE book_url = ?", text: old.id)
+            }
+            try upsertBooks(value.books)
+            let retainedSources = Set(value.sources.map(\.id))
+            for old in expected.sources where !retainedSources.contains(old.id) {
+                try executeBound("DELETE FROM book_sources WHERE book_source_url = ?", text: old.id)
+            }
+            try upsertBookSources(value.sources)
+            if value.groups != expected.groups { try replaceBookGroups(value.groups) }
+            if value.bookmarks != expected.bookmarks { try replaceBookmarks(value.bookmarks) }
+            if value.records != expected.records { try replaceReadRecords(value.records) }
+            if value.searchKeywords != expected.searchKeywords { try replaceSearchKeywords(value.searchKeywords) }
+            if value.rssSources != expected.rssSources { try replaceRssSources(value.rssSources) }
+            if value.rssStars != expected.rssStars { try replaceRssStars(value.rssStars) }
+            if value.rssReadRecords != expected.rssReadRecords {
+                try clearRssReadRecords()
+                try appendRssReadRecords(value.rssReadRecords)
+            }
+            if value.txtRules != expected.txtRules { try replaceTxtTocRules(value.txtRules) }
+            if value.tts != expected.tts { try replaceHttpTTS(value.tts) }
+            if value.subscriptions != expected.subscriptions { try replaceRuleSubs(value.subscriptions) }
+            if value.keyboardAssists != expected.keyboardAssists { try replaceKeyboardAssists(value.keyboardAssists) }
+            for (bookURL, chapters) in value.chapters where chapters != expected.chapters[bookURL] {
+                try writeChapters(chapters, bookURL: bookURL)
+            }
+            try storeRules(value.replaceRules)
+        }
     }
 
     public func loadBookSources() throws -> [BookSource] {
@@ -72,38 +147,53 @@ public actor LegadoDatabase {
             if values.isEmpty {
                 try Self.execute(handle, "DELETE FROM book_sources")
             } else {
-                let placeholders = Array(repeating: "?", count: values.count).joined(separator: ",")
-                let prune = try prepare("DELETE FROM book_sources WHERE book_source_url NOT IN (\(placeholders))")
-                defer { sqlite3_finalize(prune) }
-                for (offset, value) in values.enumerated() {
-                    try bind(value.bookSourceUrl, to: prune, at: Int32(offset + 1))
-                }
-                try stepDone(prune)
+                try pruneRows(table: "book_sources", keyColumn: "book_source_url", keeping: values.map(\.bookSourceUrl))
             }
-            let statement = try prepare("""
-                INSERT INTO book_sources(
-                    book_source_url, book_source_group, custom_order, enabled, position, payload
-                ) VALUES(?, ?, ?, ?, ?, ?)
-                ON CONFLICT(book_source_url) DO UPDATE SET
-                    book_source_group = excluded.book_source_group,
-                    custom_order = excluded.custom_order,
-                    enabled = excluded.enabled,
-                    position = excluded.position,
-                    payload = excluded.payload
-                """)
-            defer { sqlite3_finalize(statement) }
-            for (position, value) in values.enumerated() {
-                sqlite3_reset(statement)
-                sqlite3_clear_bindings(statement)
-                try bind(value.bookSourceUrl, to: statement, at: 1)
-                if let group = value.bookSourceGroup { try bind(group, to: statement, at: 2) }
-                else { sqlite3_bind_null(statement, 2) }
-                sqlite3_bind_int64(statement, 3, Int64(value.customOrder))
-                sqlite3_bind_int(statement, 4, value.enabled ? 1 : 0)
-                sqlite3_bind_int64(statement, 5, Int64(position))
-                try bind(try encoder.encode(value), to: statement, at: 6)
-                try stepDone(statement)
-            }
+            try upsertBookSources(values)
+        }
+    }
+
+    public func updateBookSource(_ source: BookSource, in all: [BookSource]) throws {
+        let statement = try prepare("""
+            UPDATE book_sources
+            SET book_source_group = ?, custom_order = ?, enabled = ?, payload = ?
+            WHERE book_source_url = ?
+            """)
+        defer { sqlite3_finalize(statement) }
+        if let group = source.bookSourceGroup { try bind(group, to: statement, at: 1) }
+        else { sqlite3_bind_null(statement, 1) }
+        sqlite3_bind_int64(statement, 2, Int64(source.customOrder))
+        sqlite3_bind_int(statement, 3, source.enabled ? 1 : 0)
+        try bind(try encoder.encode(source), to: statement, at: 4)
+        try bind(source.bookSourceUrl, to: statement, at: 5)
+        try stepDone(statement)
+        if sqlite3_changes(handle) == 0 { try replaceBookSources(all) }
+    }
+
+    private func upsertBookSources(_ values: [BookSource], startingAt start: Int = 0) throws {
+        let statement = try prepare("""
+            INSERT INTO book_sources(
+                book_source_url, book_source_group, custom_order, enabled, position, payload
+            ) VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(book_source_url) DO UPDATE SET
+                book_source_group = excluded.book_source_group,
+                custom_order = excluded.custom_order,
+                enabled = excluded.enabled,
+                position = excluded.position,
+                payload = excluded.payload
+            """)
+        defer { sqlite3_finalize(statement) }
+        for (position, value) in values.enumerated() {
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+            try bind(value.bookSourceUrl, to: statement, at: 1)
+            if let group = value.bookSourceGroup { try bind(group, to: statement, at: 2) }
+            else { sqlite3_bind_null(statement, 2) }
+            sqlite3_bind_int64(statement, 3, Int64(value.customOrder))
+            sqlite3_bind_int(statement, 4, value.enabled ? 1 : 0)
+            sqlite3_bind_int64(statement, 5, Int64(start + position))
+            try bind(try encoder.encode(value), to: statement, at: 6)
+            try stepDone(statement)
         }
     }
 
@@ -131,14 +221,37 @@ public actor LegadoDatabase {
         if values.isEmpty {
             try Self.execute(handle, "DELETE FROM books")
         } else {
-            let placeholders = Array(repeating: "?", count: values.count).joined(separator: ",")
-            let prune = try prepare("DELETE FROM books WHERE book_url NOT IN (\(placeholders))")
+            try pruneRows(table: "books", keyColumn: "book_url", keeping: values.map(\.bookUrl))
+        }
+        try upsertBooks(values)
+    }
+
+    private func pruneRows(table: String, keyColumn: String, keeping keys: [String]) throws {
+        if keys.count <= 500 {
+            let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ",")
+            let prune = try prepare("DELETE FROM \(table) WHERE \(keyColumn) NOT IN (\(placeholders))")
             defer { sqlite3_finalize(prune) }
-            for (offset, value) in values.enumerated() {
-                try bind(value.bookUrl, to: prune, at: Int32(offset + 1))
+            for (offset, key) in keys.enumerated() {
+                try bind(key, to: prune, at: Int32(offset + 1))
             }
             try stepDone(prune)
+            return
         }
+        try Self.execute(handle, "CREATE TEMP TABLE IF NOT EXISTS _legado_keep(id TEXT PRIMARY KEY NOT NULL)")
+        try Self.execute(handle, "DELETE FROM _legado_keep")
+        let insert = try prepare("INSERT OR IGNORE INTO _legado_keep(id) VALUES(?)")
+        defer { sqlite3_finalize(insert) }
+        for key in keys {
+            sqlite3_reset(insert)
+            sqlite3_clear_bindings(insert)
+            try bind(key, to: insert, at: 1)
+            try stepDone(insert)
+        }
+        try Self.execute(handle, "DELETE FROM \(table) WHERE \(keyColumn) NOT IN (SELECT id FROM _legado_keep)")
+        try Self.execute(handle, "DELETE FROM _legado_keep")
+    }
+
+    private func upsertBooks(_ values: [Book]) throws {
         let insert = try prepare("""
             INSERT INTO books(book_url, name, author, position, payload) VALUES(?, ?, ?, ?, ?)
             ON CONFLICT(book_url) DO UPDATE SET
@@ -318,6 +431,22 @@ public actor LegadoDatabase {
 
     public func deleteAllSearchKeywords() throws { try Self.execute(handle, "DELETE FROM search_keywords") }
 
+    private func replaceSearchKeywords(_ values: [SearchKeyword]) throws {
+        try transaction {
+            try deleteAllSearchKeywords()
+            let statement = try prepare("INSERT INTO search_keywords(word, usage, last_use_time) VALUES(?, ?, ?)")
+            defer { sqlite3_finalize(statement) }
+            for value in values {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                try bind(value.word, to: statement, at: 1)
+                sqlite3_bind_int64(statement, 2, Int64(value.usage))
+                sqlite3_bind_int64(statement, 3, value.lastUseTime)
+                try stepDone(statement)
+            }
+        }
+    }
+
     public func importLegacySearchKeywords(_ words: [String]) throws {
         guard try count("search_keywords") == 0, !words.isEmpty else { return }
         let now: Int64 = 0
@@ -368,15 +497,18 @@ public actor LegadoDatabase {
 
     public func deleteSourceVariables(_ sourceKey: String) throws {
         let statement = try prepare("""
-            DELETE FROM caches WHERE `key` LIKE 'v_' || ? || '_%'
+            DELETE FROM caches WHERE instr(`key`, 'v_' || ? || '_') = 1
                 OR `key` = 'userInfo_' || ?
                 OR `key` = 'loginHeader_' || ?
                 OR `key` = 'sourceVariable_' || ?
                 OR `key` = 'infoMap_' || ?
+                OR `key` = 'webLoginGeneration_' || ?
+                OR `key` = 'sourceCookies_' || ?
             """)
         defer { sqlite3_finalize(statement) }
-        for index in 1...5 { try bind(sourceKey, to: statement, at: Int32(index)) }
+        for index in 1...7 { try bind(sourceKey, to: statement, at: Int32(index)) }
         try stepDone(statement)
+        BookSourceRuntimeStore.shared.evict(sourceID: sourceKey)
     }
 
     public func clearExpiredCaches(now: Int64) throws {
@@ -512,6 +644,37 @@ public actor LegadoDatabase {
     }
 
     public func loadHttpTTS() throws -> [HttpTTS] { try load("SELECT payload FROM httpTTS ORDER BY name", as: HttpTTS.self) }
+
+    public func loadHttpTTS(retiring presets: [HttpTTS], deleting ids: Set<Int64> = []) throws -> [HttpTTS] {
+        func matchesUnmodifiedPreset(_ engine: HttpTTS) -> Bool {
+            guard var preset = presets.first(where: { $0.id == engine.id }) else { return false }
+            preset.lastUpdateTime = engine.lastUpdateTime
+            if preset.loginUi != engine.loginUi,
+               let original = preset.loginUi, let stored = engine.loginUi,
+               let originalForm = try? JSONValue.decode(data: Data(original.utf8)),
+               originalForm == (try? JSONValue.decode(data: Data(stored.utf8))) {
+                preset.loginUi = engine.loginUi
+            }
+            return preset == engine
+        }
+
+        var active: [HttpTTS] = []
+        try transaction {
+            let statement = try prepare("DELETE FROM httpTTS WHERE id = ?")
+            defer { sqlite3_finalize(statement) }
+            for engine in try loadHttpTTS() {
+                if ids.contains(engine.id) || engine.isRetiredNextEngine || matchesUnmodifiedPreset(engine) {
+                    sqlite3_reset(statement)
+                    sqlite3_bind_int64(statement, 1, engine.id)
+                    try stepDone(statement)
+                } else {
+                    active.append(engine)
+                }
+            }
+        }
+        return active
+    }
+
     public func replaceHttpTTS(_ values: [HttpTTS]) throws {
         try replaceAll(
             deleteSQL: "DELETE FROM httpTTS",
@@ -522,6 +685,26 @@ public actor LegadoDatabase {
             try self.bind(value.name, to: statement, at: 2)
             try self.bind(data, to: statement, at: 3)
         }
+    }
+
+    public func importHttpTTS(_ engines: [HttpTTS]) throws -> [HttpTTS] {
+        var result: [HttpTTS] = []
+        try transaction {
+            let statement = try prepare("""
+                INSERT INTO httpTTS(id, name, payload) VALUES(?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET name = excluded.name, payload = excluded.payload
+                """)
+            defer { sqlite3_finalize(statement) }
+            for engine in engines {
+                sqlite3_reset(statement)
+                sqlite3_bind_int64(statement, 1, engine.id)
+                try bind(engine.name, to: statement, at: 2)
+                try bind(try encoder.encode(engine), to: statement, at: 3)
+                try stepDone(statement)
+            }
+            result = try loadHttpTTS(retiring: [])
+        }
+        return result
     }
 
     public func loadRuleSubs() throws -> [RuleSub] {
@@ -589,6 +772,42 @@ public actor LegadoDatabase {
             sqlite3_bind_int64(statement, 6, Int64(value.customOrder))
             if let loginURL = value.loginUrl { try self.bind(loginURL, to: statement, at: 7) } else { sqlite3_bind_null(statement, 7) }
             try self.bind(data, to: statement, at: 8)
+        }
+    }
+
+    public func importRssSources(_ incoming: [RssSource], onlyNewer: Bool = false) throws {
+        try transaction {
+            let existing = try loadRssSources()
+            let merged = try RSSSourceImporter().merge(incoming, into: existing, onlyNewer: onlyNewer)
+            try replaceRssSources(merged)
+        }
+    }
+
+    /// The editor changes one source. Move its dependent records in the same
+    /// transaction so a failed save leaves them reachable from the old URL.
+    public func saveRssSource(_ source: RssSource, replacing originalURL: String?) throws {
+        try transaction {
+            var values = try loadRssSources()
+            if originalURL != source.id, values.contains(where: { $0.id == source.id }) {
+                throw LegadoDatabaseError.execute("该 RSS 源地址已存在，请修改地址或编辑已有订阅。")
+            }
+            if let originalURL, originalURL != source.id {
+                try updateRssStarOrigin(from: originalURL, to: source.id)
+                try updateRssArticleOrigin(from: originalURL, to: source.id)
+                let query = try prepare("SELECT payload FROM rssReadRecords WHERE origin = ?")
+                defer { sqlite3_finalize(query) }
+                try bind(originalURL, to: query, at: 1)
+                var records = try decodeRows(query, as: RssReadRecord.self)
+                for index in records.indices { records[index].origin = source.id }
+                try updateRssReadRecords(records)
+                try deleteSourceVariables(originalURL)
+            }
+            if let index = values.firstIndex(where: { $0.id == originalURL }) {
+                values[index] = source
+            } else {
+                values.append(source)
+            }
+            try replaceRssSources(values)
         }
     }
 
@@ -1106,6 +1325,15 @@ public actor LegadoDatabase {
                 throw error
             }
         }
+        if version < 8 {
+            try execute(database, "BEGIN IMMEDIATE")
+            do {
+                try execute(database, "CREATE TABLE IF NOT EXISTS library_documents(name TEXT PRIMARY KEY, payload BLOB NOT NULL); PRAGMA user_version = 8; COMMIT")
+            } catch {
+                try? execute(database, "ROLLBACK")
+                throw error
+            }
+        }
     }
 
     private func legacyChaptersImported() -> Bool {
@@ -1166,13 +1394,20 @@ public actor LegadoDatabase {
         }
     }
 
-    private func transaction(_ operation: () throws -> Void) throws {
-        try Self.execute(handle, "BEGIN IMMEDIATE")
+    private func transaction(readOnly: Bool = false, _ operation: () throws -> Void) throws {
+        // Savepoints compose with snapshot imports while retaining rollback for every repository write.
+        let outermost = sqlite3_get_autocommit(handle) != 0
+        let begin = readOnly ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE"
+        try Self.execute(handle, outermost ? begin : "SAVEPOINT legado_write")
         do {
             try operation()
-            try Self.execute(handle, "COMMIT")
+            try Self.execute(handle, outermost ? "COMMIT" : "RELEASE SAVEPOINT legado_write")
         } catch {
-            try? Self.execute(handle, "ROLLBACK")
+            if outermost { try? Self.execute(handle, "ROLLBACK") }
+            else {
+                try? Self.execute(handle, "ROLLBACK TO SAVEPOINT legado_write")
+                try? Self.execute(handle, "RELEASE SAVEPOINT legado_write")
+            }
             throw error
         }
     }
@@ -1275,6 +1510,9 @@ public actor SQLiteBookSourceRepository: BookSourceRepository {
         return try await database.loadBookSources()
     }
     public func save(_ sources: [BookSource]) async throws { try await database.replaceBookSources(sources) }
+    public func saveUpdate(_ source: BookSource, in sources: [BookSource]) async throws {
+        try await database.updateBookSource(source, in: sources)
+    }
 }
 
 public actor SQLiteBookRepository: SourceSwitchBookRepository {
@@ -1377,4 +1615,103 @@ public actor SQLiteBookGroupRepository: BookGroupRepository {
         return try await database.loadBookGroups()
     }
     public func save(_ groups: [BookGroup]) async throws { try await database.replaceBookGroups(groups) }
+}
+
+extension LegadoDatabase {
+    // Persist pending defaults in the same transaction as the imported library.
+    // Replay is idempotent if iOS terminates the app before the defaults are applied.
+    public func restoreLibrary(_ archive: AndroidLibraryImport, sections: Set<ImportSection>,
+                               legacyRulesURL: URL) throws {
+        try transaction {
+            if sections.contains(.books) {
+                var books = try loadBooks()
+                var positions: [String: Int] = [:]
+                positions.reserveCapacity(books.count)
+                for index in books.indices where positions[books[index].id] == nil {
+                    positions[books[index].id] = index
+                }
+                // The shelf also has a unique (name, author) constraint. Keep its current
+                // source when an Android library contains the same work under another URL.
+                var works = Book.indicesByWork(books)
+                for incoming in archive.books {
+                    if let index = positions[incoming.id] {
+                        books[index].mergeRemark(from: incoming)
+                        let existing = books[index]
+                        guard incoming.durChapterTime > existing.durChapterTime ||
+                                (incoming.durChapterTime == existing.durChapterTime &&
+                                 (incoming.durChapterIndex, incoming.durChapterPos) > (existing.durChapterIndex, existing.durChapterPos)) else { continue }
+                        books[index].durChapterIndex = incoming.durChapterIndex
+                        books[index].durChapterTitle = incoming.durChapterTitle
+                        books[index].durChapterPos = incoming.durChapterPos
+                        books[index].durChapterTime = incoming.durChapterTime
+                    } else if let index = works[[incoming.name, incoming.author]] {
+                        books[index].mergeRemark(from: incoming)
+                    } else {
+                        works[[incoming.name, incoming.author]] = books.count
+                        positions[incoming.id] = books.count
+                        var book = incoming
+                        book.group = 0 // Android group bits have no identity in this library.
+                        books.append(book)
+                    }
+                }
+                try upsertBooks(books)
+            }
+            if sections.contains(.sources) {
+                let existing = try loadBookSources()
+                var ids = Set(existing.map(\.id))
+                let additions = archive.sources.filter { ids.insert($0.id).inserted }
+                try upsertBookSources(additions, startingAt: existing.count)
+            }
+            if sections.contains(.rules) {
+                var existing = try storedRules(legacyURL: legacyRulesURL)
+                var ids = Set(existing.map(\.id))
+                existing.append(contentsOf: archive.rules.filter { ids.insert($0.id).inserted })
+                try storeImportValue(existing, key: "rules")
+            }
+            if sections.contains(.preferences) {
+                var pending = try importValue([String: Bool].self, key: "preferences") ?? [:]
+                pending.merge(archive.preferences) { _, incoming in incoming }
+                try storeImportValue(pending, key: "preferences")
+            }
+        }
+    }
+
+    public func applyImportedPreferences() throws {
+        try transaction {
+            guard let pending = try importValue([String: Bool].self, key: "preferences") else { return }
+            for (key, value) in pending { UserDefaults.standard.set(value, forKey: key) }
+            try executeBound("DELETE FROM library_documents WHERE name = ?", text: "preferences")
+        }
+    }
+
+    func storedRules(legacyURL: URL) throws -> [ReplaceRule] {
+        if let stored = try importValue([ReplaceRule].self, key: "rules") { return stored }
+        guard FileManager.default.fileExists(atPath: legacyURL.path) else { return [] }
+        return try decoder.decode([ReplaceRule].self, from: Data(contentsOf: legacyURL))
+    }
+
+    func storeRules(_ rules: [ReplaceRule]) throws { try storeImportValue(rules, key: "rules") }
+
+    private func importValue<T: Decodable>(_ type: T.Type, key: String) throws -> T? {
+        try load("SELECT payload FROM library_documents WHERE name = ?", as: type, bindings: [key]).first
+    }
+
+    private func storeImportValue<T: Encodable>(_ value: T, key: String) throws {
+        let statement = try prepare("INSERT OR REPLACE INTO library_documents(name,payload) VALUES(?,?)")
+        defer { sqlite3_finalize(statement) }
+        try bind(key, to: statement, at: 1)
+        try bind(encoder.encode(value), to: statement, at: 2)
+        try stepDone(statement)
+    }
+}
+
+public struct LibraryRuleRepository: ReplaceRuleRepository {
+    public static var legacyURL: URL { LegadoDatabase.defaultURL().deletingLastPathComponent().appendingPathComponent("replace-rules.json") }
+    public init() {}
+    public func load() async throws -> [ReplaceRule] {
+        try await LegadoDatabase.shared().storedRules(legacyURL: Self.legacyURL)
+    }
+    public func save(_ rules: [ReplaceRule]) async throws {
+        try await LegadoDatabase.shared().storeRules(rules)
+    }
 }

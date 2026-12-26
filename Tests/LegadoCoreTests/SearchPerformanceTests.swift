@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import LegadoCore
 
@@ -53,6 +54,30 @@ struct SearchPerformanceTests {
         }
         #expect(results == [sources[1].id, sources[0].id])
         #expect(await transport.requests().count == 2)
+    }
+
+    @Test func prioritizesConsistentlyFastMatchesWithinSuccessfulSources() async {
+        let history = BookSearchHistory()
+        let slow = source("slow"), fast = source("fast")
+        let input = [slow, fast]
+        let now = Date()
+        for source in input {
+            let book = SearchBook(bookURL: "book", origin: source.id, originName: source.bookSourceName, type: 0, name: "书")
+            let result = SourceSearchOutcome(sourceID: source.id, books: [book], diagnostics: [])
+            for seconds in (source.id == fast.id ? [0.1, 8, 0.2] : [2, 3, 4]) {
+                await history.record(result, duration: seconds, now: now)
+            }
+        }
+        #expect(await history.ordered(input, preferred: [], now: now).map(\.id) == [fast.id, slow.id])
+        #expect(await history.ordered(input, preferred: [slow.id], now: now) == input)
+        #expect(await history.ordered(input, preferred: [], now: now.addingTimeInterval(90_000)) == input)
+
+        let service = BookSearchService(transport: PerformanceSearchTransport(), history: history)
+        var arrivals: [String] = []
+        for await result in service.searchOutcomes(keyword: "书", sources: input, maximumConcurrentSources: 1) {
+            arrivals.append(result.sourceID)
+        }
+        #expect(arrivals == [fast.id, slow.id])
     }
 
     @Test func historySurvivesRelaunchAndFailuresRemainEligibleForRecovery() async {
@@ -130,6 +155,144 @@ struct SearchPerformanceTests {
         #expect(try await slow.value.decodedText == "released")
     }
 
+    @Test @MainActor func batchTestOptionsCapItemsComplexConcurrencyAndSkipHistory() async throws {
+        let webView = DelayedPerformanceWebView()
+        let history = BookSearchHistory()
+        var sources = (0..<4).map { idx -> BookSource in
+            var s = source("web-\(idx)")
+            s.searchUrl = #"/search,{"webView":true}"#
+            return s
+        }
+        var manyItems = source("many")
+        manyItems.searchUrl = "/many?q={{key}}"
+        sources.append(manyItems)
+
+        let started = StartedSourceRecorder()
+        let service = BookSearchService(
+            transport: ManyItemsSearchTransport(itemCount: 80),
+            webViewExecutor: webView,
+            history: history
+        )
+        var outcomes: [String: SourceSearchOutcome] = [:]
+        for await value in service.searchOutcomes(
+            keyword: "书",
+            sources: sources,
+            maximumConcurrentSources: 6,
+            includeDisabled: true,
+            maximumConcurrentComplexSources: 1,
+            maximumItemsPerSource: 20,
+            maximumResponseBytes: 4 * 1_024 * 1_024,
+            recordHistory: false,
+            onSourceStarted: { id in started.record(id) }
+        ) {
+            outcomes[value.sourceID] = value
+        }
+        #expect(outcomes.count == 5)
+        #expect(webView.maximumRunning == 1)
+        #expect(outcomes[manyItems.id]?.books.count == 20)
+        #expect(started.ids().count == 5)
+    }
+
+    @Test func urlSessionTransportRejectsResponsesExceedingConfiguredByteLimit() async throws {
+        let server = try OversizedResponseLoopbackServer(bodyBytes: 64 * 1_024)
+        let port = try await server.start()
+        defer { server.stop() }
+
+        let transport = URLSessionHTTPTransport()
+        var prepared = try LegadoURLBuilder().prepare("http://127.0.0.1:\(port)/large")
+        prepared.maximumResponseBytes = 4 * 1_024
+
+        do {
+            _ = try await transport.data(for: prepared.urlRequest(timeout: 5))
+            Issue.record("超大响应应被字节上限拦截")
+        } catch let error as URLError {
+            #expect(error.code == .dataLengthExceedsMaximum)
+        }
+    }
+
+    @Test func complexSourceDetectionCoversJsLibSearchRulesAndInlineExpressions() {
+        let plain = source("plain")
+        #expect(!BookSearchService.isComplexSource(plain))
+
+        var withPage = source("paged")
+        withPage.searchUrl = "/search?q={{key}}&p={{page}}"
+        #expect(!BookSearchService.isComplexSource(withPage))
+
+        var withJsLib = source("jslib")
+        withJsLib.jsLib = "function helper() { return 'ok'; }"
+        #expect(BookSearchService.isComplexSource(withJsLib))
+
+        var withRuleJS = source("rulejs")
+        withRuleJS.ruleSearch?.bookList = "@js:JSON.parse(result).books"
+        #expect(BookSearchService.isComplexSource(withRuleJS))
+
+        var withInlineExpr = source("inline")
+        withInlineExpr.searchUrl = "/search?q={{java.put('k', key)}}"
+        #expect(BookSearchService.isComplexSource(withInlineExpr))
+
+        var withHeaderJS = source("headerjs")
+        withHeaderJS.header = #"{"X-Sign":"{{source.getKey()}}"}"#
+        #expect(BookSearchService.isComplexSource(withHeaderJS))
+    }
+
+    @Test func synchronousJavaScriptRequestsEnforceBatchMaximumResponseBytes() async throws {
+        let server = try OversizedResponseLoopbackServer(bodyBytes: 64 * 1_024)
+        let port = try await server.start()
+        defer { server.stop() }
+
+        var directSource = source("js-direct-large")
+        directSource.searchUrl = """
+        @js:
+        var resp = java.get('http://127.0.0.1:\(port)/large');
+        'https://unused.example/search?len=' + resp.body().length
+        """
+
+        var ajaxSource = source("js-ajax-large")
+        ajaxSource.searchUrl = """
+        @js:
+        var body = java.ajax('http://127.0.0.1:\(port)/large');
+        if (body.length > 4096) { throw new Error('unbounded:' + body.length); }
+        throw new Error('bounded:' + body)
+        """
+
+        let service = BookSearchService(transport: PerformanceSearchTransport(), history: .init())
+        var outcomes: [String: SourceSearchOutcome] = [:]
+        for await outcome in service.searchOutcomes(
+            keyword: "书",
+            sources: [directSource, ajaxSource],
+            maximumConcurrentSources: 2,
+            includeDisabled: true,
+            maximumConcurrentComplexSources: 1,
+            maximumResponseBytes: 4 * 1_024,
+            recordHistory: false
+        ) {
+            outcomes[outcome.sourceID] = outcome
+        }
+
+        let directError = try #require(outcomes[directSource.id]?.diagnostics.first(where: { $0.severity == .error }))
+        #expect(directError.message.contains("JavaScript"))
+
+        let ajaxError = try #require(outcomes[ajaxSource.id]?.diagnostics.first(where: { $0.severity == .error }))
+        #expect(ajaxError.message.contains("bounded:"))
+        #expect(!ajaxError.message.contains("unbounded:"))
+    }
+
+    @Test func oversizedJavaScriptLibraryDiagnosticRuleIsClamped() throws {
+        var large = source("large-lib")
+        large.jsLib = String(repeating: "a", count: 200_000)
+        do {
+            _ = try JavaScriptRuleEvaluator().evaluate(
+                script: "1",
+                result: .null,
+                executionContext: .init(source: large)
+            )
+            Issue.record("超过上限的 jsLib 应抛出资源限制错误")
+        } catch let error as RuleEngineError {
+            #expect(error.diagnostic.rule.count <= RuleDiagnostic.maximumRuleLength + 1)
+            #expect(error.diagnostic.rule.hasSuffix("…"))
+        }
+    }
+
     private func source(_ name: String) -> BookSource {
         var value = BookSource(bookSourceUrl: "https://\(name).example", bookSourceName: name)
         value.searchUrl = "/search?q={{key}}"
@@ -180,4 +343,68 @@ private final class BlockingSearchJavaScriptLoader: JavaScriptNetworkLoading, @u
         return .init(data: Data("released".utf8), statusCode: 200, headers: [:], finalURL: request.url!)
     }
     func release() { semaphore.signal() }
+}
+
+private final class StartedSourceRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+    func record(_ id: String) { lock.withLock { values.append(id) } }
+    func ids() -> [String] { lock.withLock { values } }
+}
+
+private actor ManyItemsSearchTransport: HTTPTransport {
+    private let payload: Data
+
+    init(itemCount: Int) {
+        let books = (0..<itemCount).map { #"{"name":"书\#($0)","author":"作者","url":"/book/\#($0)"}"# }
+        payload = Data("{\"books\":[\(books.joined(separator: ","))]}".utf8)
+    }
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        .init(data: payload, statusCode: 200, headers: [:], finalURL: request.url!)
+    }
+}
+
+private final class OversizedResponseLoopbackServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "legado.oversized.loopback.test")
+    private let listener: NWListener
+    private let bodyBytes: Int
+    private var continuation: CheckedContinuation<UInt16, Error>?
+
+    init(bodyBytes: Int) throws {
+        self.bodyBytes = bodyBytes
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+    }
+
+    func start() async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                self.continuation = continuation
+                self.listener.stateUpdateHandler = { [weak self] state in
+                    guard let self, let continuation = self.continuation else { return }
+                    if case .ready = state, let port = self.listener.port {
+                        self.continuation = nil
+                        continuation.resume(returning: port.rawValue)
+                    } else if case .failed(let error) = state {
+                        self.continuation = nil
+                        continuation.resume(throwing: error)
+                    }
+                }
+                let size = self.bodyBytes
+                self.listener.newConnectionHandler = { connection in
+                    connection.start(queue: self.queue)
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                        var response = Data("HTTP/1.1 200 OK\r\nContent-Length: \(size)\r\nConnection: close\r\n\r\n".utf8)
+                        response.append(Data(repeating: 0x41, count: size))
+                        connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                    }
+                }
+                self.listener.start(queue: self.queue)
+            }
+        }
+    }
+
+    func stop() { listener.cancel() }
 }

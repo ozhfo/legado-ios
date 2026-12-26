@@ -6,6 +6,7 @@ struct OtherSettingsView: View {
     @AppStorage("onlyUpdateRead") private var onlyUpdateRead = false
     @AppStorage("bookshelfSort") private var bookshelfSort = 0
     @AppStorage("defaultHomePage") private var defaultHomePage = "bookshelf"
+    @AppStorage("autoDetectImportShibboleth") private var autoDetectImportShibboleth = false
     @State private var settings = ApplicationSettingsStore.shared.settings
     @State private var maintenance: Maintenance?
     @State private var isWorking = false
@@ -24,7 +25,7 @@ struct OtherSettingsView: View {
                     Text("书架").tag("bookshelf")
                     Text("发现").tag("explore")
                     Text("统计").tag("statistics")
-                    Text("设置").tag("settings")
+                    Text("我的").tag("settings")
                 }
                 Toggle("启动时更新书架", isOn: $autoRefresh)
                 Toggle("自动更新仅检查已读至最新章的书", isOn: $onlyUpdateRead).disabled(!autoRefresh)
@@ -32,7 +33,24 @@ struct OtherSettingsView: View {
                     ForEach(BookshelfSort.allCases) { sort in Text(sort.title).tag(sort.rawValue) }
                 }
             }
+            Section("书库") {
+                NavigationLink("本机书库备份") { LocalBackupView() }
+                NavigationLink("自动备份") { WebDAVBackupView() }
+                NavigationLink("导入阅读备份") { AndroidLibraryImportView() }
+                NavigationLink("整书离线") { OfflineBooksView() }
+            }
+            Section {
+                Toggle("返回前台自动识别剪贴板口令", isOn: $autoDetectImportShibboleth)
+            } header: { Text("阅读口令") } footer: {
+                Text("开启后，仅在返回前台且剪贴板有变化时读取文字。系统可能请求粘贴权限，确认导入后才会下载规则。")
+            }
             Section("网络与存储") {
+                NavigationLink {
+                    AISettingsView()
+                } label: { Label("AI 净化设置", systemImage: "sparkles") }
+                NavigationLink {
+                    LocalServerView()
+                } label: { Label("MCP 与局域网服务", systemImage: "antenna.radiowaves.left.and.right") }
                 NavigationLink {
                     NetworkSettingsView()
                 } label: { Label("网络与缓存设置", systemImage: "network") }
@@ -86,7 +104,7 @@ struct OtherSettingsView: View {
                 await WKWebsiteDataStore.default().removeData(ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache], modifiedSince: .distantPast)
                 URLCache.shared.removeAllCachedResponses()
             case .database:
-                let database = try LegadoDatabase(url: LegadoDatabase.defaultURL())
+                let database = try LegadoDatabase.shared()
                 try await database.compact()
             }
             DiagnosticLog.shared.record(category: "存储", message: "\(operation.rawValue)完成")

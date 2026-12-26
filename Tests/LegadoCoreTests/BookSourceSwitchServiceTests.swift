@@ -3,6 +3,101 @@ import Testing
 @testable import LegadoCore
 
 struct BookSourceSwitchServiceTests {
+    @Test(arguments: ["第十二章 归途", "第１２章 · 归途", "12、归途", "第十二章"])
+    func recoversOnlyVerifiedChapterAndReportsProgress(title: String) async throws {
+        var book = Book(bookUrl: "original", name: "旅途", author: "李文", origin: "original")
+        book.durChapterIndex = 0
+        book.durChapterTitle = title
+        book.durChapterPos = 1
+        let chapters = ["序章", "第12章 归途", "尾声"].enumerated().map {
+            BookChapter(url: "page-\($0.offset)", title: $0.element, bookUrl: "other-book", index: $0.offset)
+        }
+        let content = RecordingSwitchContentLoader()
+        let fixture = ChapterLookupFixture(chapters: chapters, content: content)
+        var disabled = fixture.source
+        disabled.bookSourceUrl = "disabled"
+        disabled.enabled = false
+        var comic = fixture.source
+        comic.bookSourceUrl = "comic"
+        comic.bookSourceType = 2
+        var original = fixture.source
+        original.bookSourceUrl = book.origin
+        let counter = LookupCounter()
+        let match = try #require(await fixture.service.findReadableChapter(
+            for: book, sourceType: 0, sources: [disabled, original, comic, fixture.source, fixture.source]
+        ) { checked, total in await counter.record(checked, total) })
+        #expect(await counter.values == [[0, 1], [1, 1]])
+        #expect(match.source.id == fixture.source.id)
+        #expect(match.report.exactChapterMatch)
+        #expect(match.report.book.durChapterIndex == 1)
+        #expect(match.report.book.durChapterPos == 1)
+        #expect(match.report.verifiedContent?.content == "验证后的正文")
+        #expect(match.report.verifiedConfiguration == fixture.source.chapterConfiguration)
+        #expect(await content.chapterURL == "page-1")
+        #expect(await content.nextURL == "page-2")
+    }
+
+    @Test(arguments: [
+        ["第12章 归途", "第12章 归途"], ["第12章 离家"], ["第11章 归途"],
+        ["第12章", "第十二章"], ["第八章 春雨", "无关的番外"],
+        ["第12章 归途", "第十二章 归途"], ["第二卷 第十二章 归途"], ["12.离家"]
+    ])
+    func automaticChapterRecoveryRejectsConflictsAndAmbiguityBeforeLoadingBody(titles: [String]) async {
+        var book = Book(bookUrl: "original", name: "旅途", author: "李文", origin: "original")
+        book.durChapterTitle = "第12章 归途"
+        let chapters = titles.enumerated().map {
+            BookChapter(url: "page-\($0.offset)", title: $0.element, bookUrl: "other-book", index: $0.offset)
+        }
+        let content = RecordingSwitchContentLoader()
+        let fixture = ChapterLookupFixture(chapters: chapters, content: content)
+        let match = await fixture.service.findReadableChapter(for: book, sourceType: 0, sources: [fixture.source]) { _, _ in }
+        #expect(match == nil)
+        #expect(await content.chapterURL == nil)
+    }
+
+    @Test(arguments: [true, false]) func lookupSkipsOtherShelfEntriesButAllowsSameURLSwitch(sameURL: Bool) async {
+        var book = Book(bookUrl: sameURL ? "other-book" : "original", name: "旅途", author: "李文", origin: "original")
+        book.durChapterTitle = "序言"
+        let content = RecordingSwitchContentLoader()
+        let fixture = ChapterLookupFixture(chapters: [.init(url: "intro", title: "序言", bookUrl: "other-book", index: 0)],
+                                           content: content)
+        let match = await fixture.service.findReadableChapter(
+            for: book, sourceType: 0, sources: [fixture.source], shelfURLs: ["other-book"]
+        ) { _, _ in }
+        #expect((match != nil) == sameURL)
+        #expect(await content.chapterURL == (sameURL ? "intro" : nil))
+    }
+
+    @Test(arguments: [("张华", "李文"), ("李文", "张华"), ("", "未知作者")])
+    func recoveryRequiresEvidenceOfKnownAuthor(search: String, detail: String) async {
+        var book = Book(bookUrl: "original", name: "旅途", author: "李文", origin: "original")
+        book.durChapterTitle = "序言"
+        let content = RecordingSwitchContentLoader()
+        let fixture = ChapterLookupFixture(chapters: [.init(url: "intro", title: "序言", bookUrl: "other-book", index: 0)],
+                                           content: content, searchAuthor: search, detailAuthor: detail)
+        let match = await fixture.service.findReadableChapter(for: book, sourceType: 0, sources: [fixture.source]) { _, _ in }
+        #expect(match == nil)
+        #expect(await content.chapterURL == nil)
+    }
+
+    @Test(arguments: [true, false]) func previewFailureNamesTheFailedStep(directory: Bool) async throws {
+        let book = Book(bookUrl: "original", name: "旅途", author: "李文", origin: "original")
+        let error = RuleDiagnostic(severity: .error, code: "request.failed", message: "请求超时", rule: "url")
+        let chapters = [BookChapter(url: "intro", title: "序言", bookUrl: "other-book", index: 0)]
+        let loader = StubSwitchLoader(chapters: chapters, diagnostics: directory ? [error] : [])
+        let service = BookSourceSwitchService(detailLoader: loader, chapterLoader: loader,
+                                              contentLoader: SwitchContentLoader(diagnostics: directory ? [] : [error]))
+        do {
+            _ = try await service.preview(current: book,
+                candidate: SearchBook(bookURL: "other-book", origin: "other", originName: "测试", type: 0, name: book.name),
+                source: .init(bookSourceUrl: "other", bookSourceName: "测试"))
+            Issue.record("不完整的内容无法作为换源预览")
+        } catch let failure as SourcePreviewError {
+            #expect(failure.localizedDescription.contains(directory ? "目录" : "正文"))
+            #expect(failure.localizedDescription.contains("请求超时"))
+        }
+    }
+
     @Test func loadsCandidateDirectoryWithExistingReadingConfiguration() async {
         var current = Book(bookUrl: "old", name: "书", origin: "old")
         current.readConfig = BookReadConfig()
@@ -137,9 +232,52 @@ struct BookSourceSwitchServiceTests {
         #expect(candidates[0].score > candidates[1].score)
     }
 
+    @Test(arguments: [0, 1])
+    func sourceSwitchKeepsAudioAndTextPositionsSeparate(type: Int) async {
+        var current = Book(bookUrl: "old", name: "旅途", origin: "old-source")
+        current.type = type
+        var text = BookSource(bookSourceUrl: "https://text.test", bookSourceName: "文字")
+        text.searchUrl = "/search"
+        var audio = BookSource(bookSourceUrl: "https://audio.test", bookSourceName: "有声")
+        audio.searchUrl = "/search"
+        audio.bookSourceType = 1
+        let sources = [text, audio]
+        let books = sources.map {
+            SearchBook(bookURL: $0.id + "/book", origin: $0.id, originName: $0.bookSourceName,
+                       type: $0.bookSourceType, name: current.name)
+        }
+        let outcomes = books.map { SourceSearchOutcome(sourceID: $0.origin, books: [$0], diagnostics: []) }
+        let searcher = StubSwitchSearch(report: .init(books: books, outcomes: outcomes))
+        let matches = await BookSourceSwitchService(searcher: searcher).candidates(for: current, sources: sources)
+        #expect(matches.map(\.book.origin) == [sources[type].id])
+    }
+
+    @Test func audioPreviewRejectsProseAndPreservesProgressForValidStreams() async throws {
+        var current = Book(bookUrl: "old", name: "旅途", origin: "old-source")
+        current.type = 1
+        current.durChapterTitle = "第一集"
+        current.durChapterPos = 15_234
+        current.readConfig = BookReadConfig()
+        current.readConfig?.playSpeed = 1.5
+        var audio = BookSource(bookSourceUrl: "https://audio.test", bookSourceName: "有声")
+        audio.bookSourceType = 1
+        let candidate = SearchBook(bookURL: audio.id + "/book", origin: audio.id, originName: audio.bookSourceName,
+                                   type: 1, name: current.name)
+        let loader = StubSwitchLoader(chapters: [.init(url: "/1", title: "第一集", bookUrl: candidate.bookURL, index: 0)])
+        let invalid = BookSourceSwitchService(detailLoader: loader, chapterLoader: loader, contentLoader: SwitchContentLoader())
+        #expect(await invalid.prepareSwitch(current: current, candidate: candidate, source: audio) == nil)
+        let valid = BookSourceSwitchService(detailLoader: loader, chapterLoader: loader,
+                                            contentLoader: SwitchContentLoader(body: "/one.mp3"))
+        let result = try await valid.preview(current: current, candidate: candidate, source: audio)
+        #expect(result.verifiedContent?.content == "/one.mp3")
+        #expect(result.book.durChapterPos == current.durChapterPos)
+        #expect(result.book.readConfig == current.readConfig)
+    }
+
     @Test func preservesCharacterPositionWhenChapterTitleMatches() {
         var current = Book(bookUrl: "old", name: "书", origin: "old")
         current.customTag = "收藏"
+        current.remark = "重读第五章"
         current.group = 8
         current.totalChapterNum = 10
         current.durChapterIndex = 4
@@ -162,6 +300,7 @@ struct BookSourceSwitchServiceTests {
         #expect(report.book.durChapterPos == 388)
         #expect(report.book.durChapterTime == 77)
         #expect(report.book.customTag == "收藏")
+        #expect(report.book.remark == current.remark)
         #expect(report.book.group == 8)
         #expect(report.book.readConfig == current.readConfig)
     }
@@ -193,6 +332,30 @@ struct BookSourceSwitchServiceTests {
         let source = BookSource(bookSourceUrl: "new", bookSourceName: "新源")
 
         #expect(await service.prepareSwitch(current: current, candidate: candidate, source: source) == nil)
+    }
+
+    @Test(arguments: [("其他作者", ""), ("", "其他作者")])
+    func automaticSuggestionSkipsSameTitleWithConflictingAuthor(searchAuthor: String, detailAuthor: String) async throws {
+        let current = Book(bookUrl: "old", name: "书", author: "林舟", origin: "old")
+        let first = SearchBook(bookURL: "wrong-book", origin: "wrong", originName: "甲", type: 0, name: "书", author: searchAuthor)
+        let second = SearchBook(bookURL: "right-book", origin: "right", originName: "乙", type: 0, name: "书", author: "作者：林舟 著")
+        let sources = [first, second].map {
+            var source = BookSource(bookSourceUrl: $0.origin, bookSourceName: $0.originName)
+            source.searchUrl = "/search"
+            return source
+        }
+        let search = StubSwitchSearch(report: .init(books: [], outcomes: [
+            .init(sourceID: first.origin, books: [first], diagnostics: []),
+            .init(sourceID: second.origin, books: [second], diagnostics: [])
+        ]))
+        let loader = StubSwitchLoader(
+            chapters: [BookChapter(url: "chapter", title: "第一章", bookUrl: "new", index: 0)],
+            detailAuthors: [first.origin: detailAuthor]
+        )
+        let service = BookSourceSwitchService(searcher: search, detailLoader: loader, chapterLoader: loader,
+                                              contentLoader: SwitchContentLoader())
+        let suggestion = try #require(await service.firstAvailableSource(for: current, sources: sources))
+        #expect(suggestion.source.id == second.origin)
     }
 
     @Test func automaticallySkipsBrokenCandidateAndUsesFirstValidDirectory() async {
@@ -279,6 +442,30 @@ struct BookSourceSwitchServiceTests {
     }
 }
 
+private actor LookupCounter {
+    var values: [[Int]] = []
+    func record(_ value: Int, _ total: Int) { values.append([value, total]) }
+}
+
+private struct ChapterLookupFixture {
+    let service: BookSourceSwitchService
+    let source: BookSource
+
+    init(chapters: [BookChapter], content: RecordingSwitchContentLoader,
+         searchAuthor: String = "作者：李文", detailAuthor: String = "李文") {
+        var source = BookSource(bookSourceUrl: "other", bookSourceName: "候选源")
+        source.searchUrl = "/find"
+        self.source = source
+        let candidate = SearchBook(bookURL: "other-book", origin: source.id, originName: source.bookSourceName,
+                                   type: 0, name: "旅途", author: searchAuthor)
+        let search = StubSwitchSearch(report: .init(books: [candidate], outcomes: [
+            .init(sourceID: source.id, books: [candidate], diagnostics: [])
+        ]))
+        let loader = StubSwitchLoader(chapters: chapters, detailAuthors: [source.id: detailAuthor])
+        service = .init(searcher: search, detailLoader: loader, chapterLoader: loader, contentLoader: content)
+    }
+}
+
 private struct SwitchContentLoader: ChapterContentLoading {
     var body = "验证后的正文"
     var diagnostics: [RuleDiagnostic] = []
@@ -324,8 +511,10 @@ private struct StubSwitchSearch: BookSourceSearching {
 private struct StubSwitchLoader: BookDetailLoading, ChapterListLoading {
     let chapters: [BookChapter]
     var diagnostics: [RuleDiagnostic] = []
+    var detailAuthors: [String: String] = [:]
     func loadDetail(searchBook: SearchBook, source: BookSource) async -> BookDetailReport {
-        .init(book: Book(bookUrl: searchBook.bookURL, name: searchBook.name, author: searchBook.author, origin: source.bookSourceUrl))
+        .init(book: Book(bookUrl: searchBook.bookURL, name: searchBook.name,
+                         author: detailAuthors[source.id] ?? searchBook.author, origin: source.bookSourceUrl))
     }
     func loadChapters(book: Book, source: BookSource, maxPages: Int) async -> ChapterListReport {
         .init(chapters: chapters, diagnostics: diagnostics)

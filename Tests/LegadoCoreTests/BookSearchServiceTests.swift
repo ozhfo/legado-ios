@@ -47,13 +47,47 @@ struct BookSearchServiceTests {
         accumulator.add(books)
 
         #expect(accumulator.results(keyword: "key").map(\.bookURL) == [
-            "exact-high", "exact-tie", "exact-low", "tag-high", "tag-low",
-            "contains-high", "contains-low", "other-low", "other-high"
+            "exact-high", "exact-tie", "exact-low",
+            "contains-high", "contains-low",
+            "tag-high", "tag-low",
+            "other-high", "other-low"
+        ])
+        #expect(accumulator.results(keyword: "key", sortOrder: .originCount).map(\.bookURL) == [
+            "other-high", "tag-high", "exact-high", "exact-tie", "contains-high",
+            "exact-low", "contains-low", "tag-low", "other-low"
         ])
         var extraOrigin = books[0]
         extraOrigin.origins = ["source-1", "source-2", "source-3"]
         accumulator.add([extraOrigin])
         #expect(accumulator.results(keyword: "key").first?.bookURL == "exact-low")
+    }
+
+    @Test func authorSearchNormalizesDecorationAndCaseAndRanksByOriginCountDescending() {
+        func book(_ name: String, author: String, origins: Int) -> SearchBook {
+            var value = SearchBook(bookURL: "https://source.test/\(name)", origin: "s0", originName: "s0", type: 0, name: name, author: author)
+            value.origins = Set((0..<origins).map { "source-\($0)" })
+            return value
+        }
+        var accumulator = BookSearchAccumulator()
+        accumulator.add([
+            book("星界游民", author: "作者：晨星LL", origins: 28),
+            book("我在末世有套房", author: "作者：晨星LL", origins: 33),
+            book("学霸的黑科技系统：番外", author: "作者：晨星LL", origins: 3),
+            book("学霸的黑科技系统", author: "晨星LL", origins: 37),
+            book("野朋友", author: "作者：晨星LL", origins: 10),
+            book("这游戏也太真实了", author: "作者：晨星LL", origins: 44)
+        ])
+
+        let expected = [
+            "这游戏也太真实了",
+            "学霸的黑科技系统",
+            "我在末世有套房",
+            "星界游民",
+            "野朋友",
+            "学霸的黑科技系统：番外"
+        ]
+        #expect(accumulator.results(keyword: "晨星ll").map(\.name) == expected)
+        #expect(accumulator.results(keyword: "晨星LL").map(\.name) == expected)
     }
 
     @Test func exposesEarlierMetadataAndVariablesToLaterSearchFields() async throws {
@@ -113,7 +147,7 @@ struct BookSearchServiceTests {
 
         let report = await BookSearchService(transport: transport).search(keyword: "关键词", sources: [source])
 
-        #expect(report.books.map(\.name) == ["关键词", "分类书", "关键词扩展", "其他"])
+        #expect(report.books.map(\.name) == ["关键词", "关键词扩展", "分类书", "其他"])
     }
 
     @Test func searchesJSONSourceAndResolvesRelativeURLs() async throws {
@@ -150,6 +184,58 @@ struct BookSearchServiceTests {
         #expect(report.books.map(\.name).sorted() == ["Swift 入门", "Swift 进阶"])
         #expect(report.books.allSatisfy { $0.bookURL.hasPrefix("https://api.example.test/book/") })
         #expect(report.outcomes[0].diagnostics.isEmpty)
+    }
+
+    @Test func stringifiedResponseAndDirectFieldsGiveTheSameBooks() async throws {
+        let endpoint = try #require(URL(string: "https://catalogue.test/find"))
+        let body = #"{"items":[{"name":"渡口","path":"/a"},{"name":"渡口外传","path":"/b"}]}"#
+        let transport = SearchMockTransport(response: .init(
+            data: Data(body.utf8), statusCode: 200, headers: [:], finalURL: endpoint
+        ))
+        var source = BookSource(bookSourceUrl: "https://catalogue.test", bookSourceName: "目录")
+        source.searchUrl = "/find?q={{key}}"
+        let service = BookSearchService(transport: transport)
+        for input in ["String(result)", "result", "result.toString()", "'' + result", "String(src)"] {
+            source.ruleSearch = .init(
+                bookList: """
+                @js:(function () {
+                  try { return JSON.parse(\(input)).items; }
+                  catch (_) { return []; }
+                })()
+                """,
+                name: "$.name", bookUrl: "$.path"
+            )
+            let report = await service.search(keyword: "渡口", page: 1, source: source)
+            #expect(report.diagnostics.isEmpty)
+            #expect(report.books.map(\.name) == ["渡口", "渡口外传"])
+            #expect(report.books.map(\.bookURL) == ["https://catalogue.test/a", "https://catalogue.test/b"])
+        }
+    }
+
+    @Test func scriptCanReturnElementsAndReadTheirFieldsAsHTMLStrings() async throws {
+        let endpoint = try #require(URL(string: "https://shelf.test/list"))
+        let body = """
+        <main>
+          <article data-path="/trail"><h2>山径</h2><small>小林</small></article>
+          <article data-path="/sea"><h2>海岸</h2><small>阿涛</small></article>
+        </main>
+        """
+        let transport = SearchMockTransport(response: .init(
+            data: Data(body.utf8), statusCode: 200, headers: [:], finalURL: endpoint
+        ))
+        var source = BookSource(bookSourceUrl: "https://shelf.test", bookSourceName: "书单")
+        source.searchUrl = "/list?q={{key}}"
+        source.ruleSearch = .init(
+            bookList: "@js:result.select('main').select('article')",
+            name: "@js:result.select('h2').text()",
+            author: "@js:result.select('small').get(0).text()",
+            bookUrl: "@js:result.attr('data-path')"
+        )
+        let report = await BookSearchService(transport: transport).search(keyword: "山", page: 1, source: source)
+        #expect(report.diagnostics.isEmpty)
+        #expect(report.books.map(\.name) == ["山径", "海岸"])
+        #expect(report.books.map(\.author) == ["小林", "阿涛"])
+        #expect(report.books.map(\.bookURL) == ["https://shelf.test/trail", "https://shelf.test/sea"])
     }
 
     @Test func mergesSameBookAcrossSources() async throws {

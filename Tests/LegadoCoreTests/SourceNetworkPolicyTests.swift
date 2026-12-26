@@ -3,6 +3,11 @@ import Testing
 @testable import LegadoCore
 
 struct SourceNetworkPolicyTests {
+    @Test func boundedDelegateImplementsTaskAuthenticationSelector() {
+        let delegate = BoundedDataTaskDelegate(maxBytes: 1_024, settingsStore: .shared, interceptHostsRedirects: true)
+        #expect(delegate.responds(to: #selector(URLSessionTaskDelegate.urlSession(_:task:didReceive:completionHandler:))))
+    }
+
     @Test func persistentCookieDomainGroupsSubdomains() {
         #expect(LegadoCookieStore.persistenceDomain(for: "www.example.com") == "example.com")
         #expect(LegadoCookieStore.persistenceDomain(for: "www.content.example.com") == "example.com")
@@ -20,6 +25,40 @@ struct SourceNetworkPolicyTests {
         #expect(serial?.intervalMilliseconds == 250)
         #expect(SourceRateLimit(rawValue: "0") == nil)
         #expect(SourceRateLimit(rawValue: "broken") == nil)
+    }
+
+    @Test func requestLimitsAlsoApplyToProgrammaticChanges() throws {
+        var prepared = try LegadoURLBuilder().prepare(#"https://reader.example/page,{"retry":300}"#)
+        #expect(prepared.retry == 10)
+        prepared.retry = .min
+        #expect(prepared.retry == 0)
+        prepared.retry = .max
+        #expect(prepared.retry == 10)
+        for rate in ["\(Int64.max)", "1/\(Int64.max)"] {
+            let limit = try #require(SourceRateLimit(rawValue: rate))
+            var window = SourceRateWindow()
+            #expect(window.reserve(now: .max - 5, limit: limit) == 0)
+            #expect(window.reserve(now: .max, limit: limit) == 3_599_995)
+        }
+    }
+
+    @Test func imageHeaderPrecedenceAndOriginScope() async throws {
+        var source = BookSource(bookSourceUrl: "https://books.example/library", bookSourceName: "源")
+        source.header = #"{"Referer":"https://books.example/","Authorization":"source credential","X-Book-Token":"private","User-Agent":"reader"}"#
+        let builder = LegadoURLBuilder()
+        let own = try await builder.coverRequest(#"/img,{"headers":{"referer":"https://books.example/book"}}"#,
+                                                 source: source, bookURL: "https://books.example/title")
+        #expect(own.url?.absoluteString == "https://books.example/img")
+        #expect(own.value(forHTTPHeaderField: "Referer") == "https://books.example/book")
+        #expect(own.value(forHTTPHeaderField: "Authorization") == "source credential")
+        #expect(!ReviewPageAddress.permitsRedirect(for: own, to: URL(string: "https://other.example/img")))
+        let cdn = try await builder.coverRequest(#"https://img.example/a,{"headers":{"X-Image-Key":"specific"}}"#,
+                                                 source: source, bookURL: nil)
+        #expect(cdn.value(forHTTPHeaderField: "X-Image-Key") == "specific")
+        #expect(cdn.value(forHTTPHeaderField: "User-Agent") == "reader")
+        #expect(cdn.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(cdn.value(forHTTPHeaderField: "X-Book-Token") == nil)
+        #expect(!cdn.httpShouldHandleCookies)
     }
 
     @Test func fixedWindowReservesAndReportsWait() {
@@ -112,6 +151,59 @@ struct SourceNetworkPolicyTests {
 
         #expect(await policy.cookieHeader(sourceID: source.id, url: url).contains("session=renewed"))
         #expect(await transport.requests().count == 2)
+        #expect(await transport.requests().last?.value(forHTTPHeaderField: "Cookie") == "session=renewed")
+    }
+
+    @Test func capturesRedirectCookieBeforeFollowingAndKeepsItForLaterRequests() async throws {
+        let server = try HostsLoopbackServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        let base = "http://127.0.0.1:\(port)"
+        let builder = LegadoURLBuilder()
+        let login = try builder.prepare(base + "/login")
+        let chapter = try builder.prepare(base + "/chapter")
+        let policy = SourceNetworkPolicy()
+        var source = BookSource(bookSourceUrl: base, bookSourceName: "登录源")
+        source.enabledCookieJar = true
+        let suite = "legado.redirect-cookie.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = URLSessionHTTPTransport(settingsStore: ApplicationSettingsStore(defaults: defaults))
+
+        let redirected = try await policy.execute(login, source: source, transport: transport, timeout: 5)
+        #expect(redirected.finalURL == chapter.url)
+        #expect(redirected.decodedText.contains("session=renewed"))
+        #expect(await policy.cookieHeader(sourceID: source.id, url: chapter.url) == "session=renewed")
+        #expect(await policy.cookieHeader(sourceID: source.id, url: login.url).isEmpty)
+        let subsequent = try await policy.execute(chapter, source: source, transport: transport, timeout: 5)
+        #expect(subsequent.decodedText.contains("session=renewed"))
+    }
+
+    @Test(arguments: [301, 302, 303, 307, 308])
+    func redirectMergesOnlyDestinationCookiesAndPreservesMethodSemantics(status: Int) async throws {
+        let policy = SourceNetworkPolicy()
+        let prepared = try LegadoURLBuilder().prepare(
+            #"https://login.redirect.test/session,{"method":"POST","body":"login=1","headers":{"Cookie":"private=1","Authorization":"secret"}}"#
+        )
+        let target = try #require(URL(string: "https://books.redirect.test/home"))
+        let source = BookSource(bookSourceUrl: prepared.url.absoluteString, bookSourceName: "登录源")
+        await policy.setCookieHeader("target=1", sourceID: source.id, url: target)
+        let transport = RecordingPolicyTransport(results: [
+            .success(.init(data: Data(), statusCode: status, headers: [
+                "Location": target.absoluteString, "Set-Cookie": "session=new; Domain=redirect.test; Path=/; Secure"
+            ], finalURL: prepared.url)),
+            .success(.init(data: Data(), statusCode: 200, headers: [:], finalURL: target))
+        ])
+
+        _ = try await policy.execute(prepared, source: source, transport: transport, timeout: 1)
+        let hop = try #require(await transport.requests().last)
+        let pairs = Set((hop.value(forHTTPHeaderField: "Cookie") ?? "").components(separatedBy: "; "))
+        #expect(hop.url == target)
+        #expect(pairs == ["target=1", "session=new"])
+        #expect(hop.value(forHTTPHeaderField: "Authorization") == nil)
+        let keepsBody = status == 307 || status == 308
+        #expect(hop.httpMethod == (keepsBody ? "POST" : "GET"))
+        #expect(hop.httpBody == (keepsBody ? prepared.body : nil))
     }
 
     @Test func decodesExplicitLegacyCharsetAndHeaderCharset() throws {
@@ -186,6 +278,29 @@ struct SourceNetworkPolicyTests {
         var received = Data()
         for try await chunk in streamed.chunks { received.append(chunk) }
         #expect(received == Data("ab".utf8))
+    }
+
+    @Test func webViewResponseKeepsOriginalHeadersAndStoresFinalBrowserCookies() async throws {
+        let url = try #require(URL(string: "https://\(UUID().uuidString).invalid/page"))
+        let cookies = ["session=afterJS", "device=two"].flatMap { value in
+            HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": value + "; Path=/"], for: url)
+        }
+        defer { cookies.forEach(HTTPCookieStorage.shared.deleteCookie) }
+        let header = "session=beforeJS; Path=/"
+        var page = HTTPResponse(data: Data(), statusCode: 200, headers: ["Set-Cookie": header], finalURL: url)
+        page.webViewCookies = SourceBrowserCookies(cookies, for: [url])
+        let executor = await RecordingWebViewExecutor(response: page)
+        let source = BookSource(bookSourceUrl: url.absoluteString, bookSourceName: "Browser")
+        let prepared = try LegadoURLBuilder().prepare(url.absoluteString + #",{"webView":true}"#)
+        let policy = SourceNetworkPolicy()
+        let revision = BookSourceRuntimeStore.shared.loginRevision(for: source.id)
+
+        let response = try await policy.execute(prepared, source: source, transport: RecordingPolicyTransport(results: []),
+                                                timeout: 2, webViewExecutor: executor)
+        #expect(response.headers["Set-Cookie"] == header)
+        let stored = await policy.cookieHeader(sourceID: source.id, url: url)
+        #expect(Set(stored.components(separatedBy: "; ")) == ["session=afterJS", "device=two"])
+        #expect(BookSourceRuntimeStore.shared.loginRevision(for: source.id) == revision)
     }
 
     @Test func routesWebViewRequestsThroughExecutorAndStillAppliesBodyJS() async throws {
@@ -389,17 +504,48 @@ struct SourceNetworkPolicyTests {
         #expect(requests.count == 1)
     }
 
+    @Test(arguments: [10, 15])
+    func httpTTSEvaluatesSpeechExpressionsInJSONRequests(rate: Int) async throws {
+        let url = try #require(URL(string: "https://tts.example/synthesize"))
+        let transport = RecordingPolicyTransport(results: [.success(.init(
+            data: Data([1, 2, 3]), statusCode: 200, headers: ["Content-Type": "audio/mpeg"], finalURL: url
+        ))])
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = HttpTTSService(networkPolicy: .init(), transport: transport, cache: .init(directory: directory))
+        let engine = HttpTTS(id: 13, name: "语速表达式", url: #"""
+        https://tts.example/synthesize,{"method":"POST","body":{
+            "text":{{JSON.stringify(speakText)}},
+            "rate":{{speakSpeed}},
+            "scale":{{speakSpeed / 10}},
+            "legacy":{{java.get('speakSpeed') / 10}},
+            "next":{{speakSpeed + 1}}
+        }}
+        """#)
+        let text = "他说：\"继续。\"\n第二段\\结尾"
+        _ = try await service.audio(engine: engine, text: text, speechRate: rate)
+        let requests = await transport.requests()
+        let data = try #require(requests.first?.httpBody)
+        let body = try JSONValue.decode(data: data)
+        #expect(body["text"] == .string(text))
+        #expect(body["rate"] == .number(Double(rate)))
+        #expect(body["scale"] == .number(Double(rate) / 10))
+        #expect(body["legacy"] == body["scale"])
+        #expect(body["next"] == .number(Double(rate + 1)))
+    }
+
     @Test func httpTTSStreamsChunksAndStoresCompletedResponseInCache() async throws {
         let url = try #require(URL(string: "https://tts.example/stream"))
         let first = Data(repeating: 0x41, count: 4)
         let second = Data(repeating: 0x42, count: 3)
         let transport = RecordingStreamingTransport(url: url, chunks: [first, second])
-        var engine = HttpTTS(id: 12, name: "流式", url: url.absoluteString)
+        var engine = HttpTTS(id: 12, name: "流式", url: url.absoluteString + "?rate={{speakSpeed / 10}}&length={{speakText.length}}")
         engine.contentType = #"audio/.*"#
         let cache = HttpTTSAudioCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
         let service = HttpTTSService(networkPolicy: .init(), transport: transport, cache: cache)
 
         let streamed = try await service.audioStream(engine: engine, text: "第一段", speechRate: 10)
+        #expect(await transport.streamURL?.query == "rate=1&length=3")
         #expect(streamed.isIncremental)
         #expect(streamed.expectedContentLength == 7)
         var received: [Data] = []
@@ -412,6 +558,48 @@ struct SourceNetworkPolicyTests {
         for try await chunk in cached.chunks { cachedData.append(chunk) }
         #expect(cachedData == first + second)
         #expect(await transport.requestCount() == 1)
+    }
+
+    @Test func persistentCookiesHydrateAcrossPolicyInstancesAndClearOnRemove() async throws {
+        let sourceID = "https://persist-\(UUID().uuidString.lowercased()).example"
+        let url = try #require(URL(string: "\(sourceID)/chapter"))
+        let firstPolicy = SourceNetworkPolicy(persistentCookies: true)
+        await firstPolicy.setCookieHeader("token=persisted123", sourceID: sourceID, url: url)
+
+        let secondPolicy = SourceNetworkPolicy(persistentCookies: true)
+        let hydrated = await secondPolicy.cookieHeader(sourceID: sourceID, url: url)
+        #expect(hydrated.contains("token=persisted123"))
+
+        await secondPolicy.removeCookies(sourceID: sourceID)
+        let thirdPolicy = SourceNetworkPolicy(persistentCookies: true)
+        #expect(await thirdPolicy.cookieHeader(sourceID: sourceID, url: url).isEmpty)
+    }
+
+    @Test func httpTTSCacheInvalidatesWhenLoginInfoOrRevisionChanges() async throws {
+        let url = try #require(URL(string: "https://tts-auth.example/audio"))
+        let audio1 = Data([0x01, 0x02, 0x03, 0x04])
+        let audio2 = Data([0x05, 0x06, 0x07, 0x08])
+        let transport = RecordingPolicyTransport(results: [
+            .success(.init(data: audio1, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url)),
+            .success(.init(data: audio2, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url))
+        ])
+        let engineID = Int64.random(in: 100_000...999_999)
+        var engine = HttpTTS(id: engineID, name: "鉴权测试", url: url.absoluteString)
+        engine.contentType = #"audio/.*"#
+        defer { BookSourceRuntimeStore.shared.evict(sourceID: engine.sourceKey) }
+
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let service = HttpTTSService(networkPolicy: .init(), transport: transport, cache: .init(directory: cacheDir))
+
+        BookSourceRuntimeStore.shared.put(sourceID: engine.sourceKey, key: "loginInfo", value: #"{"token":"v1"}"#)
+        let first = try await service.audio(engine: engine, text: "同一句", speechRate: 5)
+        #expect(first.data == audio1)
+
+        BookSourceRuntimeStore.shared.put(sourceID: engine.sourceKey, key: "loginInfo", value: #"{"token":"v2"}"#)
+        let second = try await service.audio(engine: engine, text: "同一句", speechRate: 5)
+        #expect(second.data == audio2)
+        #expect(await transport.requests().count == 2)
     }
 
     @Test func httpTTSCacheSeparatesEnginesAndInvalidatesEditedVoiceConfiguration() async throws {
@@ -447,6 +635,70 @@ struct SourceNetworkPolicyTests {
         #expect(value.lastUpdateTime > 0)
     }
 
+    @Test func httpTTSImportsAndroidFieldTypesAndPreservesExactIdentifiers() throws {
+        let json = #"""
+        [
+            {"id":" 9007199254740993 ","name":"一","url":"https://tts.example","concurrentRate":2.5,
+             "header":{"Accept":"audio/mpeg","X-Voice":"一"},"enabledCookieJar":1,"lastUpdateTime":9007199254740995},
+            {"id":-100,"name":"二","url":"https://tts.example","concurrentRate":"3/1000",
+             "header":"@js:makeHeaders()","enabledCookieJar":" FALSE ","lastUpdateTime":"1700000000000"}
+        ]
+        """#
+        let values = try HttpTTSImporter.decode(Data(json.utf8))
+        #expect(values.map(\.id) == [9_007_199_254_740_993, -100])
+        #expect(values.map(\.lastUpdateTime) == [9_007_199_254_740_995, 1_700_000_000_000])
+        #expect(values.map(\.concurrentRate) == ["2.5", "3/1000"])
+        #expect(values.map(\.enabledCookieJar) == [true, false])
+        let header = try #require(values[0].header)
+        #expect(try JSONDecoder().decode([String: String].self, from: Data(header.utf8)) == ["Accept": "audio/mpeg", "X-Voice": "一"])
+        #expect(values[1].header == "@js:makeHeaders()")
+        #expect(try HttpTTSImporter.decode(JSONEncoder().encode(values)) == values)
+    }
+
+    @Test func httpTTSImportsSingleEngineInChineseTextEncodings() throws {
+        let json = " \r\n" + #"{"id":42,"name":"中文朗读","url":"https://tts.example","concurrentRate":3,"enabledCookieJar":"1"}"# + " \t\n"
+        let gb18030 = try #require(HTTPTextDecoder.encoding(named: "GB18030"))
+        let formats: [(String.Encoding, [UInt8])] = [
+            (.utf8, []), (.utf8, [0xEF, 0xBB, 0xBF]),
+            (.utf16LittleEndian, [0xFF, 0xFE]), (.utf16LittleEndian, []),
+            (.utf16BigEndian, [0xFE, 0xFF]), (.utf16BigEndian, []),
+            (.utf32LittleEndian, []), (.utf32BigEndian, []), (gb18030, [])
+        ]
+        for (encoding, bom) in formats {
+            let body = try #require(json.data(using: encoding))
+            let engines = try HttpTTSImporter.decode(Data(bom) + body)
+            #expect(engines.map(\.name) == ["中文朗读"])
+            #expect(engines[0].id == 42)
+            #expect(engines[0].concurrentRate == "3")
+            #expect(engines[0].enabledCookieJar == true)
+        }
+    }
+
+    @Test func httpTTSKeepsDistinctEnginesWithoutIDsAcrossRepeatedImports() throws {
+        let json = #"""
+        [{"name":"朗读","url":"https://tts.example","header":{"Voice":"一"}},
+         {"name":"朗读","url":"https://tts.example","header":{"Voice":"二"}}]
+        """#
+        let engines = try HttpTTSImporter.decode(Data(json.utf8))
+        #expect(Set(engines.map(\.id)).count == 2)
+        let reordered = #"{"url":"https://tts.example","header":{"Voice":"一"},"name":"朗读"}"#
+        #expect(try HttpTTSImporter.decode(Data(reordered.utf8)).first?.id == engines[0].id)
+    }
+
+    @Test func httpTTSRejectsEmptyMalformedAndNonEngineDocuments() {
+        let invalid: [(Data, HttpTTSImporter.Failure)] = [
+            (Data(), .empty), (Data("\u{FEFF} \n\t".utf8), .empty), (Data("[]".utf8), .empty),
+            (Data("{".utf8), .invalidJSON), (Data("null".utf8), .invalidJSON),
+            (Data(#"[{"name":"错","url":"ok","header":[]}]"#.utf8), .invalidJSON),
+            (Data(#"{"bookSourceName":"书源"}"#.utf8), .missingFields(1)),
+            (Data(#"[{"name":"一","url":"ok"},{"name":"二","url":" "}]"#.utf8), .missingFields(2)),
+            (Data([0xEF, 0xBB, 0xBF, 0xFF]), .encoding)
+        ]
+        for (data, failure) in invalid {
+            #expect(throws: failure) { try HttpTTSImporter.decode(data) }
+        }
+    }
+
     @Test func httpTTSRejectsTextErrorResponse() async throws {
         let url = try #require(URL(string: "https://tts.example/error"))
         let response = HTTPResponse(
@@ -455,7 +707,7 @@ struct SourceNetworkPolicyTests {
             headers: ["Content-Type": "application/json"],
             finalURL: url
         )
-        let transport = RecordingPolicyTransport(results: Array(repeating: .success(response), count: 6))
+        let transport = RecordingPolicyTransport(results: [.success(response)])
         let engine = HttpTTS(id: 10, name: "错误", url: url.absoluteString)
         let cache = HttpTTSAudioCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
 
@@ -466,7 +718,7 @@ struct SourceNetworkPolicyTests {
                 cache: cache
             ).audio(engine: engine, text: "测试", speechRate: 5)
         }
-        #expect(await transport.requests().count == 6)
+        #expect(await transport.requests().count == 1)
     }
 
     @Test func httpTTSRebuildsRequestWhenLoginCheckInitializesURL() async throws {
@@ -519,6 +771,7 @@ private actor RecordingPolicyTransport: HTTPTransport {
 private actor RecordingStreamingTransport: StreamingHTTPTransport {
     let url: URL
     let values: [Data]
+    private(set) var streamURL: URL?
     private var count = 0
 
     init(url: URL, chunks: [Data]) {
@@ -537,6 +790,7 @@ private actor RecordingStreamingTransport: StreamingHTTPTransport {
     }
 
     func stream(for request: URLRequest) async throws -> HTTPStreamResponse {
+        streamURL = request.url
         count += 1
         let chunks = values
         return .init(

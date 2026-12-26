@@ -11,6 +11,7 @@ public enum DuplicatePolicy: Sendable {
 public enum BookSourceImportError: Error, Equatable, LocalizedError {
     case emptyDocument
     case invalidDocument(String)
+    case invalidShibboleth(String)
     case invalidSources([BookSourceIssue])
     case duplicate(String)
 
@@ -20,6 +21,8 @@ public enum BookSourceImportError: Error, Equatable, LocalizedError {
             return "导入内容为空"
         case .invalidDocument(let detail):
             return "无法解析书源 JSON：\(detail)"
+        case .invalidShibboleth(let message):
+            return message
         case .invalidSources(let issues):
             return issues.map(\.message).joined(separator: "；")
         case .duplicate(let url):
@@ -92,11 +95,48 @@ public struct BookSourceImporter: Sendable {
             } catch {
                 let placeholder = BookSource(bookSourceUrl: entry["bookSourceUrl"]?.stringValue ?? "",
                                              bookSourceName: entry["bookSourceName"]?.stringValue ?? "第 \(index + 1) 项")
+                let detail = Self.describeDecodeError(error, index: index)
                 rejected.append(.init(source: placeholder, issues: [.init(severity: .error, code: "source.decode",
-                    field: "[\(index)]", message: "第 \(index + 1) 项：\(error.localizedDescription)")]))
+                    field: detail.field, message: detail.message)]))
             }
         }
         return .init(sources: sources, rejected: rejected)
+    }
+
+    private static func describeDecodeError(_ error: Error, index: Int) -> (field: String, message: String) {
+        let prefix = "[\(index)]"
+        guard let decodingError = error as? DecodingError else {
+            return (prefix, "第 \(index + 1) 项：\(error.localizedDescription)")
+        }
+        func formatPath(_ path: [CodingKey]) -> String {
+            path.map { key in
+                if let intValue = key.intValue { return "[\(intValue)]" }
+                return key.stringValue
+            }.joined(separator: ".")
+        }
+        switch decodingError {
+        case .typeMismatch(let type, let context):
+            let path = formatPath(context.codingPath)
+            let field = path.isEmpty ? prefix : "\(prefix).\(path)"
+            let label = path.isEmpty ? "字段" : "字段 \(path)"
+            return (field, "第 \(index + 1) 项：\(label) 类型不匹配（期望 \(type)）")
+        case .valueNotFound(let type, let context):
+            let path = formatPath(context.codingPath)
+            let field = path.isEmpty ? prefix : "\(prefix).\(path)"
+            let label = path.isEmpty ? "字段" : "字段 \(path)"
+            return (field, "第 \(index + 1) 项：\(label) 缺少有效值（期望 \(type)）")
+        case .keyNotFound(let key, let context):
+            let path = formatPath(context.codingPath + [key])
+            let field = path.isEmpty ? prefix : "\(prefix).\(path)"
+            return (field, "第 \(index + 1) 项：缺少必需字段 \(path)")
+        case .dataCorrupted(let context):
+            let path = formatPath(context.codingPath)
+            let field = path.isEmpty ? prefix : "\(prefix).\(path)"
+            let label = path.isEmpty ? "JSON 数据格式无效" : "字段 \(path) 格式无效"
+            return (field, "第 \(index + 1) 项：\(label)")
+        @unknown default:
+            return (prefix, "第 \(index + 1) 项：\(error.localizedDescription)")
+        }
     }
 
     public func decode(_ data: Data) throws -> [BookSource] {
@@ -107,7 +147,9 @@ public struct BookSourceImporter: Sendable {
 
     public func normalizedData(_ data: Data) throws -> Data {
         guard data.count <= Self.maximumDocumentBytes else { throw BookSourceImportError.invalidDocument("书源文件超过 50 MB") }
-        let cleaned = decodeText(stripUTF8BOM(decompressIfGzip(data)))
+        // Decoding UTF-16 with explicit byte order preserves its BOM as U+FEFF.
+        // Strip it after transcoding so the preview receives plain UTF-8 JSON.
+        let cleaned = stripUTF8BOM(decodeText(decompressIfGzip(data)))
         guard cleaned.count <= Self.maximumDocumentBytes else { throw BookSourceImportError.invalidDocument("解压后书源超过 50 MB") }
         guard !String(decoding: cleaned, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw BookSourceImportError.emptyDocument
@@ -137,7 +179,11 @@ public struct BookSourceImporter: Sendable {
         }
 
         var merged = existing
-        var index = Dictionary(uniqueKeysWithValues: merged.enumerated().map { ($1.id, $0) })
+        var index: [String: Int] = [:]
+        index.reserveCapacity(merged.count)
+        for (offset, source) in merged.enumerated() where index[source.id] == nil {
+            index[source.id] = offset
+        }
         var inserted = 0
         var replaced = 0
         var skipped = 0

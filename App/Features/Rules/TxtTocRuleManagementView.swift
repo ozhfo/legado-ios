@@ -6,17 +6,23 @@ final class TxtTocRuleManagementModel: ObservableObject {
     @Published private(set) var rules: [TxtTocRule] = []
     @Published var message: String?
     private let repository: SQLiteConfigurationRepository?
+    private var saveTask: Task<Result<Void, Error>, Never>?
+    private var saveGeneration = 0
+    private var persistedRules: [TxtTocRule] = []
 
     init() {
-        repository = (try? LegadoDatabase(url: LegadoDatabase.defaultURL())).map {
+        repository = (try? LegadoDatabase.shared()).map {
             SQLiteConfigurationRepository(database: $0)
         }
     }
 
     func load() async {
         guard let repository else { message = "无法打开目录规则数据库"; return }
+        _ = await saveTask?.value
         do {
-            rules = try await repository.loadTxtTocRules(initialDefaults: TxtTocRuleDefaults.load()).sorted { $0.serialNumber < $1.serialNumber }
+            let loaded = try await repository.loadTxtTocRules(initialDefaults: TxtTocRuleDefaults.load()).sorted { $0.serialNumber < $1.serialNumber }
+            rules = loaded
+            persistedRules = loaded
         }
         catch { message = error.localizedDescription }
     }
@@ -29,16 +35,19 @@ final class TxtTocRuleManagementModel: ObservableObject {
         if await persist(updated), report { message = "已恢复内置目录规则" }
     }
 
-    func save(_ rule: TxtTocRule) async -> Bool {
+    private func validationError(_ rule: TxtTocRule) -> String? {
         guard !rule.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !rule.rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || rule.id == -100 else {
-            message = "名称和正则不能为空"
-            return false
+            return "名称和正则不能为空"
         }
         guard rule.rule.isEmpty || (try? NSRegularExpression(pattern: rule.rule, options: .anchorsMatchLines)) != nil else {
-            message = "目录正则语法错误"
-            return false
+            return "目录正则语法错误"
         }
+        return nil
+    }
+
+    func save(_ rule: TxtTocRule) async -> Bool {
+        if let error = validationError(rule) { message = error; return false }
         var updated = rules
         if let index = updated.firstIndex(where: { $0.id == rule.id }) { updated[index] = rule }
         else { var value = rule; value.serialNumber = (updated.map(\.serialNumber).max() ?? 0) + 1; updated.append(value) }
@@ -60,26 +69,81 @@ final class TxtTocRuleManagementModel: ObservableObject {
         _ = await persist(updated)
     }
 
+    func importText(_ text: String) async -> String? {
+        do {
+            let input = try RuleImportInput.parse(text, kind: "textTocRule")
+            _ = try await merge(input.documentData())
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
     func importData(_ data: Data) async {
         do {
-            let decoded: [TxtTocRule]
-            if let values = try? JSONDecoder().decode([TxtTocRule].self, from: data) { decoded = values }
-            else { decoded = [try JSONDecoder().decode(TxtTocRule.self, from: data)] }
-            var merged = rules
-            for value in decoded {
-                if let index = merged.firstIndex(where: { $0.id == value.id }) { merged[index] = value }
-                else { merged.append(value) }
-            }
-            for index in merged.indices { merged[index].serialNumber = index + 1 }
-            if await persist(merged) { message = "已导入 \(decoded.count) 条目录规则" }
+            let count = try await merge(data)
+            message = "已导入 \(count) 条目录规则"
         } catch { message = error.localizedDescription }
     }
 
-    private func persist(_ values: [TxtTocRule]) async -> Bool {
-        guard let repository else { message = "无法打开目录规则数据库"; return false }
+    func importFile(_ file: SecurityScopedImportURL) async {
+        guard !file.isDirectory else {
+            message = "所选项目是文件夹，请选择目录规则 JSON 文件。"
+            return
+        }
         do {
-            try await repository.saveTxtTocRules(values)
-            rules = try await repository.loadTxtTocRules().sorted { $0.serialNumber < $1.serialNumber }
+            let data = try await Task.detached(priority: .userInitiated) { try file.readData() }.value
+            await importData(data)
+        } catch {
+            message = "无法读取目录规则文件“\(file.url.lastPathComponent)”：\(error.localizedDescription)"
+        }
+    }
+
+    private struct InvalidRule: LocalizedError {
+        let errorDescription: String?
+    }
+
+    private func merge(_ data: Data) async throws -> Int {
+        let decoded: [TxtTocRule]
+        if let values = try? JSONDecoder().decode([TxtTocRule].self, from: data) { decoded = values }
+        else { decoded = [try JSONDecoder().decode(TxtTocRule.self, from: data)] }
+        guard !decoded.isEmpty else { throw InvalidRule(errorDescription: "目录规则内容为空") }
+        var merged = rules
+        for value in decoded {
+            if let error = validationError(value) { throw InvalidRule(errorDescription: error) }
+            if let index = merged.firstIndex(where: { $0.id == value.id }) { merged[index] = value }
+            else { merged.append(value) }
+        }
+        for index in merged.indices { merged[index].serialNumber = index + 1 }
+        try await saveRules(merged)
+        return decoded.count
+    }
+
+    private func saveRules(_ values: [TxtTocRule]) async throws {
+        guard let repository else { throw LegadoDatabaseError.open("无法打开目录规则数据库") }
+        let sorted = values.sorted { $0.serialNumber < $1.serialNumber }
+        rules = sorted
+        saveGeneration &+= 1
+        let generation = saveGeneration
+        let previousSave = saveTask
+        let task = Task { @MainActor [weak self, repository] () -> Result<Void, Error> in
+            _ = await previousSave?.value
+            do {
+                try await repository.saveTxtTocRules(sorted)
+                self?.persistedRules = sorted
+                return .success(())
+            } catch {
+                if let self, saveGeneration == generation { rules = persistedRules }
+                return .failure(error)
+            }
+        }
+        saveTask = task
+        let result = await task.value
+        if saveGeneration == generation { saveTask = nil }
+        try result.get()
+    }
+
+    private func persist(_ values: [TxtTocRule]) async -> Bool {
+        do {
+            try await saveRules(values)
             return true
         } catch { message = error.localizedDescription; return false }
     }
@@ -89,6 +153,7 @@ struct TxtTocRuleManagementView: View {
     @StateObject private var model = TxtTocRuleManagementModel()
     @State private var editing: TxtTocRule?
     @State private var importing = false
+    @State private var showsTextImport = false
     @State private var exporting = false
 
     var body: some View {
@@ -117,30 +182,39 @@ struct TxtTocRuleManagementView: View {
         }
         .navigationTitle("TXT目录规则")
         .toolbar {
+            ToolbarItem(placement: .primaryAction) { EditButton() }
             ToolbarItem(placement: .primaryAction) {
                 Button("新建", systemImage: "plus") { editing = TxtTocRule() }
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
+                    Button("粘贴 JSON、URL 或阅读口令", systemImage: "doc.on.clipboard") { showsTextImport = true }
                     Button("导入JSON", systemImage: "square.and.arrow.down") { importing = true }
                     Button("导出JSON", systemImage: "square.and.arrow.up") { exporting = true }
                         .disabled(model.rules.isEmpty)
                     Button("恢复内置规则", systemImage: "arrow.counterclockwise") {
                         Task { await model.importDefaults() }
                     }
-                    EditButton()
                 } label: { Image(systemName: "ellipsis.circle") }
             }
         }
         .task { await model.load() }
+        .sheet(isPresented: $showsTextImport) {
+            RuleTextImportSheet(title: "导入 TXT 目录规则", submit: model.importText)
+        }
         .sheet(item: $editing) { value in
             TxtTocRuleEditView(value: value) { await model.save($0) }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .plainText]) { result in
-            guard case .success(let url) = result else { return }
-            let granted = url.startAccessingSecurityScopedResource()
-            defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) { Task { await model.importData(data) } }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
+            switch result {
+            case .success(let url):
+                let file = SecurityScopedImportURL(url: url)
+                Task { await model.importFile(file) }
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    model.message = error.localizedDescription
+                }
+            }
         }
         .fileExporter(
             isPresented: $exporting,

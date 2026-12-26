@@ -1,5 +1,49 @@
 import Foundation
 
+/// The map lives for a single rule pipeline, including chained <js> blocks.
+/// Only value snapshots cross from the JavaScript worker to the caller.
+final class ExploreScriptState: @unchecked Sendable {
+    enum Mode: Sendable { case kinds, action, viewName, request }
+
+    let mode: Mode
+    private let lock = NSLock()
+    private var result: ExploreActionResult
+    private var saveSeconds: Int32 = 0
+    private var needsSave: Bool?
+
+    init(_ mode: Mode, infoMap: [String: String]) {
+        self.mode = mode
+        result = .init(infoMap: infoMap)
+    }
+
+    var snapshot: ExploreActionResult { lock.withLock { result } }
+    var canPersist: Bool { mode == .action || mode == .kinds }
+    func update(_ map: [String: String]) { lock.withLock { result.infoMap = map } }
+    func showMessage(_ text: String) { lock.withLock { result.toastMessage = text } }
+    func refresh() { lock.withLock { result.shouldRefreshExplore = true } }
+
+    func scheduleSave(seconds: Int32, need: Bool) {
+        lock.withLock {
+            saveSeconds = seconds
+            needsSave = need
+        }
+    }
+
+    /// A script may opt out of automatic persistence or commit an intermediate
+    /// value with saveNow(). A later save() can schedule another write.
+    func persist(_ map: [String: String], sourceID: String, immediately: Bool = false, byDefault: Bool = false) {
+        guard canPersist else { return }
+        let seconds: Int32? = lock.withLock {
+            guard immediately || (needsSave ?? byDefault) else { return nil }
+            needsSave = false
+            return saveSeconds
+        }
+        if let seconds {
+            BookSourceRuntimeStore.shared.saveExploreInfoMap(map, sourceID: sourceID, seconds: seconds)
+        }
+    }
+}
+
 public struct BookExploreService: Sendable {
     private let transport: any HTTPTransport
     private let urlBuilder: LegadoURLBuilder
@@ -8,7 +52,7 @@ public struct BookExploreService: Sendable {
     private let webViewExecutor: (any SourceWebViewRequestExecuting)?
 
     public init(
-        transport: any HTTPTransport = URLSessionHTTPTransport(),
+        transport: any HTTPTransport = URLSessionHTTPTransport.shared,
         urlBuilder: LegadoURLBuilder = .init(),
         engine: RuleEngine = .init(),
         networkPolicy: SourceNetworkPolicy = .shared,
@@ -21,55 +65,116 @@ public struct BookExploreService: Sendable {
         self.webViewExecutor = webViewExecutor
     }
 
-    public func kinds(for source: BookSource) async -> ExploreKindsReport {
+    public func loadExploreInfoMap(for source: BookSource) -> [String: String] {
+        let json = BookSourceRuntimeStore.shared.get(sourceID: source.id, key: "exploreInfoMap")
+        guard !json.isEmpty else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: Data(json.utf8))) ?? [:]
+    }
+
+    public func saveExploreInfoMap(_ map: [String: String], for source: BookSource) {
+        BookSourceRuntimeStore.shared.saveExploreInfoMap(map, sourceID: source.id)
+    }
+
+    public func evaluateViewName(
+        for kind: ExploreKind, source: BookSource, infoMap: [String: String]
+    ) async -> String {
+        // Sigma's short quoted labels are literals even when jsLib cannot run.
+        if let label = kind.viewName, (3...19).contains(label.utf16.count),
+           label.first == "'", label.last == "'" {
+            let text = label.dropFirst().dropLast()
+            if !text.contains("'"), !text.contains("\\") { return String(text) }
+        }
+        guard let rule = scriptRule(kind.viewName) else { return kind.title }
+        var context = RuleExecutionContext(baseURL: source.bookSourceUrl, source: source)
+        context.explore = ExploreScriptState(.viewName, infoMap: infoMap)
+        let evaluation = await engine.evaluate(rule, in: .string(infoMap[kind.title] ?? ""), context: context)
+        return evaluation.firstString ?? kind.title
+    }
+
+    public func executeAction(
+        for kind: ExploreKind, source: BookSource, infoMap: [String: String]
+    ) async -> ExploreActionResult {
+        let state = ExploreScriptState(.action, infoMap: infoMap)
+        var result = state.snapshot
+        if let rule = scriptRule(kind.action) {
+            var context = RuleExecutionContext(baseURL: source.bookSourceUrl, source: source)
+            context.explore = state
+            let evaluation = await engine.evaluate(rule, in: .string(infoMap[kind.title] ?? ""), context: context)
+            result = state.snapshot
+            result.diagnostics = evaluation.diagnostics
+        }
+        if !Task.isCancelled { state.persist(result.infoMap, sourceID: source.id, byDefault: true) }
+        return result
+    }
+
+    private func scriptRule(_ script: String?) -> String? {
+        guard let raw = script?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let prefix = raw.prefix(4).lowercased()
+        return prefix == "@js:" || prefix == "<js>" ? raw : "@js:" + raw
+    }
+
+    public func kinds(for source: BookSource, infoMap current: [String: String]? = nil) async -> ExploreKindsReport {
         guard let rule = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rule.isEmpty else { return .init() }
         var diagnostics: [RuleDiagnostic] = []
         let rendered: String
+        let initial = current ?? loadExploreInfoMap(for: source)
+        let state = ExploreScriptState(.kinds, infoMap: initial)
+        var infoMap = initial
         if rule.lowercased().hasPrefix("@js:") || rule.lowercased().hasPrefix("<js>") {
-            let result = await engine.evaluate(
-                rule,
-                in: .null,
-                context: .init(source: source)
-            )
-            diagnostics += result.diagnostics
-            rendered = result.firstString ?? ""
+            var context = RuleExecutionContext(baseURL: source.bookSourceUrl, source: source)
+            context.explore = state
+            let result = await engine.evaluate(rule, in: .null, context: context)
+            diagnostics = result.diagnostics
+            rendered = result.values.first?.stringValue ?? ""
+            infoMap = state.snapshot.infoMap
         } else {
             rendered = rule
         }
         do {
-            return .init(kinds: try parseKinds(rendered), diagnostics: diagnostics)
+            let kinds = try parseKinds(rendered)
+            for kind in kinds where kind.controlKind == .toggle || kind.controlKind == .select {
+                if infoMap[kind.title]?.isEmpty != false {
+                    infoMap[kind.title] = kind.defaultValue ?? kind.options.first
+                }
+            }
+            if !Task.isCancelled { state.persist(infoMap, sourceID: source.id, byDefault: infoMap != initial) }
+            return .init(kinds: kinds, diagnostics: diagnostics, infoMap: infoMap)
         } catch let error as RuleEngineError {
-            diagnostics.append(error.diagnostic)
-            return .init(diagnostics: diagnostics)
+            return .init(diagnostics: diagnostics + [error.diagnostic], infoMap: initial)
         } catch {
-            diagnostics.append(.init(
+            return .init(diagnostics: diagnostics + [.init(
                 severity: .error,
                 code: "explore.kinds",
                 message: error.localizedDescription,
                 rule: rule
-            ))
-            return .init(diagnostics: diagnostics)
+            )], infoMap: initial)
         }
     }
 
     public func explore(
         source: BookSource,
         kind: ExploreKind,
-        page: Int = 1
+        page: Int = 1,
+        infoMap: [String: String]? = nil
     ) async -> SourceSearchOutcome {
         guard let template = kind.navigableURL else {
             return failure(source, code: "explore.url", message: "发现分类缺少 URL", rule: kind.title)
         }
         let rules = resolvedRules(source) ?? .init()
         let listRule = rules.bookList ?? ""
+        let explore = ExploreScriptState(.request, infoMap: infoMap ?? loadExploreInfoMap(for: source))
         do {
             let prepared = try await RuleExecutionWorker.run {
-                try urlBuilder.prepare(
+                var context = URLTemplateContext(page: page, source: source)
+                context.explore = explore
+                return try urlBuilder.prepare(
                     template,
-                    context: .init(page: page, source: source),
+                    context: context,
                     baseURL: URL(string: source.bookSourceUrl),
-                    defaultHeaders: BookSourceHeaderResolver().resolve(source)
+                    defaultHeaders: BookSourceHeaderResolver().resolve(
+                        source, cancellation: nil, requestTimeout: nil, explore: explore
+                    )
                 )
             }
             let timeout = min(max(Double(source.respondTime) / 1_000, 5), 180)
@@ -80,14 +185,14 @@ public struct BookExploreService: Sendable {
                 timeout: timeout,
                 webViewExecutor: webViewExecutor
             )
-            let body = response.decodedText
-            let root = response.decodedJSON
+            let (body, root) = response.decodeTextAndJSON()
             var context = RuleExecutionContext(
                 variables: response.requestVariables,
                 baseURL: response.finalURL.absoluteString,
                 page: page,
                 source: source
             )
+            context.explore = explore
             let list = if listRule.isEmpty {
                 RuleEvaluation(variables: context.variables)
             } else if let root {
@@ -106,43 +211,71 @@ public struct BookExploreService: Sendable {
             let items = list.listItems(rule: listRule.trimmingListPrefix)
             if items.isEmpty, source.bookUrlPattern?.isEmpty != false,
                !diagnostics.contains(where: { $0.severity == .error }) {
-                var outcome = await NetworkBookService(engine: engine).analyzeSearchDetail(
-                    response: response, bookURL: prepared.resolvedRuleURL, source: source, context: context
+                let fallbackURL = response.finalURL == prepared.url ? prepared.resolvedRuleURL : response.finalURL.absoluteString
+                var outcome = await NetworkBookService(
+                    transport: transport,
+                    urlBuilder: urlBuilder,
+                    engine: engine,
+                    networkPolicy: networkPolicy,
+                    webViewExecutor: webViewExecutor
+                ).analyzeSearchDetail(
+                    response: response, bookURL: fallbackURL, source: source, context: context
                 )
                 outcome.diagnostics = diagnostics + outcome.diagnostics
                 return outcome
             }
             var books: [SearchBook] = []
-            for item in items {
-                try Task.checkCancellation()
-                let fields = await evaluateFields(
-                    rules,
-                    item: item,
-                    isHTML: root == nil,
-                    baseURL: response.finalURL.absoluteString,
-                    source: source,
-                    variables: context.variables,
-                    page: page
-                )
-                diagnostics += fields.diagnostics
-                guard let name = fields.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
-                let bookURL = resolve(fields.bookURL?.nilIfEmpty ?? response.finalURL.absoluteString, against: response.finalURL)
-                var book = SearchBook(
-                    bookURL: bookURL,
-                    origin: source.bookSourceUrl,
-                    originName: source.bookSourceName,
-                    type: source.bookSourceType,
-                    name: name,
-                    author: fields.author ?? ""
-                )
-                book.kind = fields.kind
-                book.coverURL = fields.coverURL.map { resolve($0, against: response.finalURL) }
-                book.intro = MetadataTextSanitizer().clean(fields.intro)
-                book.wordCount = fields.wordCount
-                book.latestChapterTitle = fields.lastChapter
-                book.originOrder = source.customOrder
-                book.variables = fields.variables
-                books.append(book)
+            if !items.isEmpty {
+                let cancellation = RuleExecutionCancellation()
+                let baseURLString = response.finalURL.absoluteString
+                let finalURL = response.finalURL
+                let isHTML = root == nil
+                let listVariables = context.variables
+                let evaluated = try await withTaskCancellationHandler {
+                    try await RuleExecutionWorker.runRule {
+                        var parsed: [SearchBook] = []
+                        var itemDiagnostics: [RuleDiagnostic] = []
+                        parsed.reserveCapacity(items.count)
+                        for item in items {
+                            try cancellation.check()
+                            let fields = evaluateFieldsSynchronously(
+                                rules,
+                                item: item,
+                                isHTML: isHTML,
+                                baseURL: baseURLString,
+                                source: source,
+                                variables: listVariables,
+                                page: page,
+                                cancellation: cancellation,
+                                explore: explore
+                            )
+                            itemDiagnostics += fields.diagnostics
+                            guard let name = fields.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
+                            let bookURL = resolve(fields.bookURL?.nilIfEmpty ?? baseURLString, against: finalURL)
+                            var book = SearchBook(
+                                bookURL: bookURL,
+                                origin: source.bookSourceUrl,
+                                originName: source.bookSourceName,
+                                type: source.bookSourceType,
+                                name: name,
+                                author: fields.author ?? ""
+                            )
+                            book.kind = fields.kind
+                            book.coverURL = fields.coverURL.map { resolve($0, against: finalURL) }
+                            book.intro = fields.intro
+                            book.wordCount = fields.wordCount
+                            book.latestChapterTitle = fields.lastChapter
+                            book.originOrder = source.customOrder
+                            book.variables = fields.variables
+                            parsed.append(book)
+                        }
+                        return (parsed, itemDiagnostics)
+                    }
+                } onCancel: {
+                    cancellation.cancel()
+                }
+                books = evaluated.0
+                diagnostics += evaluated.1
             }
             if listRule.hasPrefix("-") { books.reverse() }
             var unique = Set<String>()
@@ -210,54 +343,67 @@ public struct BookExploreService: Sendable {
         )
     }
 
-    private func evaluateFields(
+    private func evaluateFieldsSynchronously(
         _ rules: BookListRule,
         item: JSONValue,
         isHTML: Bool,
         baseURL: String,
         source: BookSource,
         variables: [String: String],
-        page: Int
-    ) async -> Fields {
+        page: Int,
+        cancellation: RuleExecutionCancellation,
+        explore: ExploreScriptState
+    ) -> Fields {
         var book = Book(bookUrl: baseURL, name: "", origin: source.bookSourceUrl)
         book.originName = source.bookSourceName
         book.originOrder = source.customOrder
         book.type = source.bookSourceType
-        var context = RuleExecutionContext(variables: variables, baseURL: baseURL, page: page, source: source, book: book, isHTMLFragment: true)
+        var context = RuleExecutionContext(
+            variables: variables,
+            baseURL: baseURL,
+            page: page,
+            source: source,
+            book: book,
+            isHTMLFragment: true
+        )
+        context.cancellation = cancellation
+        context.explore = explore
         var result = Fields()
-        let name = await evaluate(rules.name, item: item, isHTML: isHTML, baseURL: baseURL, context: context)
+        let name = evaluateSynchronously(rules.name, item: item, baseURL: baseURL, context: context)
         context.variables = name.variables
         context.book?.name = name.joinedString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let author = await evaluate(rules.author, item: item, isHTML: isHTML, baseURL: baseURL, context: context)
+        let author = evaluateSynchronously(rules.author, item: item, baseURL: baseURL, context: context)
         context.variables = author.variables
         context.book?.author = author.joinedString ?? ""
-        let kind = await evaluate(rules.kind, item: item, isHTML: isHTML, baseURL: baseURL, context: context)
+        let kind = evaluateSynchronously(rules.kind, item: item, baseURL: baseURL, context: context)
         context.variables = kind.variables
-        context.book?.kind = kind.strings.filter { !$0.isEmpty }.joined(separator: ",").nilIfEmpty
+        let joinedKind = kind.strings.filter { !$0.isEmpty }.joined(separator: ",").nilIfEmpty
+        context.book?.kind = joinedKind
         // Keep Android's field order: later rules can read earlier metadata
         // and java.put values through the current book's rule context.
-        let wordCount = await evaluate(rules.wordCount, item: item, isHTML: isHTML, baseURL: baseURL, context: context)
+        let wordCount = evaluateSynchronously(rules.wordCount, item: item, baseURL: baseURL, context: context)
         context.variables = wordCount.variables
         context.book?.wordCount = wordCount.joinedString
-        let lastChapter = await evaluate(rules.lastChapter, item: item, isHTML: isHTML, baseURL: baseURL, context: context)
+        let lastChapter = evaluateSynchronously(rules.lastChapter, item: item, baseURL: baseURL, context: context)
         context.variables = lastChapter.variables
         context.book?.latestChapterTitle = lastChapter.joinedString
-        let intro = await evaluate(rules.intro, item: item, isHTML: isHTML, baseURL: baseURL, context: context)
+        let intro = evaluateSynchronously(rules.intro, item: item, baseURL: baseURL, context: context)
         context.variables = intro.variables
-        context.book?.intro = MetadataTextSanitizer().clean(intro.joinedString)
-        let cover = await evaluate(rules.coverUrl, item: item, isHTML: isHTML, baseURL: baseURL, context: context)
+        let cleanedIntro = BookIntroContent.clean(intro.joinedString)
+        context.book?.intro = cleanedIntro
+        let cover = evaluateSynchronously(rules.coverUrl, item: item, baseURL: baseURL, context: context)
         context.variables = cover.variables
         context.book?.coverUrl = cover.joinedString.flatMap { value in
             URL(string: baseURL).map { resolve(value, against: $0) }
         }
-        let bookURL = await evaluate(rules.bookUrl, item: item, isHTML: isHTML, baseURL: baseURL, context: context)
+        let bookURL = evaluateSynchronously(rules.bookUrl, item: item, baseURL: baseURL, context: context)
         context.variables = bookURL.variables
         result.name = name.joinedString
         result.author = author.joinedString
-        result.kind = kind.strings.filter { !$0.isEmpty }.joined(separator: ",").nilIfEmpty
+        result.kind = joinedKind
         result.bookURL = isHTML ? bookURL.leadingString : bookURL.joinedString
         result.coverURL = cover.joinedString
-        result.intro = MetadataTextSanitizer().clean(intro.joinedString)
+        result.intro = cleanedIntro
         result.wordCount = wordCount.joinedString
         result.lastChapter = lastChapter.joinedString
         result.variables = context.variables
@@ -265,18 +411,17 @@ public struct BookExploreService: Sendable {
         return result
     }
 
-    private func evaluate(
+    private func evaluateSynchronously(
         _ rule: String?,
         item: JSONValue,
-        isHTML: Bool,
         baseURL: String,
         context: RuleExecutionContext
-    ) async -> RuleEvaluation {
+    ) -> RuleEvaluation {
         guard let rule, !rule.isEmpty else { return .init(variables: context.variables) }
-        if case .string = item {
-            return await engine.evaluate(rule, inText: item.stringValue, baseURL: baseURL, context: context)
+        if case .string(let text) = item {
+            return engine.evaluateSynchronously(rule, inText: text, baseURL: baseURL, context: context)
         }
-        return await engine.evaluate(rule, in: item, context: context)
+        return engine.evaluateSynchronously(rule, in: item, context: context)
     }
 
     private func resolve(_ value: String, against base: URL) -> String {

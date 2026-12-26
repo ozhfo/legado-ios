@@ -116,6 +116,7 @@ public struct ChapterContentReport: Sendable {
     public var title: String?
     public var content: String
     public var supplementalContent: String?
+    public var lyric: String?
     public var diagnostics: [RuleDiagnostic]
     public var pagesVisited: Int
 
@@ -123,12 +124,14 @@ public struct ChapterContentReport: Sendable {
         title: String? = nil,
         content: String = "",
         supplementalContent: String? = nil,
+        lyric: String? = nil,
         diagnostics: [RuleDiagnostic] = [],
         pagesVisited: Int = 0
     ) {
         self.title = title
         self.content = content
         self.supplementalContent = supplementalContent
+        self.lyric = lyric
         self.diagnostics = diagnostics
         self.pagesVisited = pagesVisited
     }
@@ -169,7 +172,7 @@ public struct NetworkBookService: Sendable {
     private let snapshotRecorder: (any DifferentialSnapshotRecording)?
 
     public init(
-        transport: any HTTPTransport = URLSessionHTTPTransport(),
+        transport: any HTTPTransport = URLSessionHTTPTransport.shared,
         urlBuilder: LegadoURLBuilder = .init(),
         engine: RuleEngine = .init(),
         networkPolicy: SourceNetworkPolicy = .shared,
@@ -195,7 +198,7 @@ public struct NetworkBookService: Sendable {
         book.type = searchBook.type
         book.kind = searchBook.kind
         book.coverUrl = searchBook.coverURL
-        book.intro = MetadataTextSanitizer().clean(searchBook.intro)
+        book.intro = BookIntroContent.clean(searchBook.intro)
         book.wordCount = searchBook.wordCount
         book.latestChapterTitle = searchBook.latestChapterTitle
         book.tocUrl = searchBook.tocURL
@@ -224,7 +227,9 @@ public struct NetworkBookService: Sendable {
         response: HTTPResponse,
         book initialBook: Book,
         source: BookSource,
-        context: RuleExecutionContext = .init()
+        context: RuleExecutionContext = .init(),
+        predecoded: (text: String, json: JSONValue?)? = nil,
+        requireName: Bool = false
     ) async -> BookDetailReport {
         var book = initialBook
         guard let rules = source.ruleBookInfo else {
@@ -232,7 +237,11 @@ public struct NetworkBookService: Sendable {
                 code: "detail.configuration", message: "书源缺少详情规则", rule: book.bookUrl
             )])
         }
-        var document = PageDocument(response: response)
+        var document = if let predecoded {
+            PageDocument(text: predecoded.text, json: predecoded.json, baseURL: response.finalURL.absoluteString)
+        } else {
+            PageDocument(response: response)
+        }
         var diagnostics: [RuleDiagnostic] = []
         var execution = context
         execution.variables = decodeVariables(book.variable).merging(response.requestVariables) { _, value in value }
@@ -255,6 +264,9 @@ public struct NetworkBookService: Sendable {
         let name = await evaluate(rules.name, in: document, context: execution)
         execution.variables = name.variables
         if canRename || book.name.isEmpty { book.name = nonempty(name.joinedString) ?? book.name }
+        if requireName, book.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .init(book: book, diagnostics: diagnostics + name.diagnostics)
+        }
         execution.book = book
         let author = await evaluate(rules.author, in: document, context: execution)
         execution.variables = author.variables
@@ -274,7 +286,7 @@ public struct NetworkBookService: Sendable {
         execution.book = book
         let intro = await evaluate(rules.intro, in: document, context: execution)
         execution.variables = intro.variables
-        book.intro = MetadataTextSanitizer().clean(intro.joinedString) ?? book.intro
+        book.intro = BookIntroContent.clean(intro.joinedString) ?? book.intro
         execution.book = book
         let cover = await evaluate(rules.coverUrl, in: document, context: execution)
         execution.variables = cover.variables
@@ -300,7 +312,8 @@ public struct NetworkBookService: Sendable {
         response: HTTPResponse,
         bookURL: String,
         source: BookSource,
-        context: RuleExecutionContext
+        context: RuleExecutionContext,
+        predecoded: (text: String, json: JSONValue?)? = nil
     ) async -> SourceSearchOutcome {
         // An empty list with no detail rules is a legitimate no-result page.
         guard source.ruleBookInfo != nil else { return .init(sourceID: source.id, books: [], diagnostics: []) }
@@ -308,7 +321,14 @@ public struct NetworkBookService: Sendable {
         seed.originName = source.bookSourceName
         seed.type = source.bookSourceType
         seed.originOrder = source.customOrder
-        let detail = await analyzeDetail(response: response, book: seed, source: source, context: context)
+        let detail = await analyzeDetail(
+            response: response,
+            book: seed,
+            source: source,
+            context: context,
+            predecoded: predecoded,
+            requireName: true
+        )
         let book = detail.book
         guard !book.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .init(sourceID: source.id, books: [], diagnostics: detail.diagnostics)
@@ -421,6 +441,7 @@ public struct NetworkBookService: Sendable {
         }
         let reverse = listRule.hasPrefix("-")
         if listRule.hasPrefix("-") || listRule.hasPrefix("+") { listRule.removeFirst() }
+        let directAudio = source.bookSourceType == 1 && nonempty(source.ruleContent?.content) == nil
         let firstURL = nonempty(book.tocUrl) ?? book.bookUrl
         var queue = [firstURL]
         var visited = Set<String>()
@@ -453,43 +474,68 @@ public struct NetworkBookService: Sendable {
                 let list = await evaluate(listRule, in: document, listMode: true, context: pageContext)
                 diagnostics += list.diagnostics
                 pageContext.variables = list.variables
-                for item in list.listItems(rule: listRule) {
-                    try Task.checkCancellation()
-                    let fragment = PageDocument(value: item, baseURL: document.baseURL, isFragment: true)
-                    var itemContext = pageContext
-                    var chapter = BookChapter(url: "", title: "", bookUrl: book.bookUrl, index: 0)
-                    chapter.baseUrl = canonicalURL
-                    itemContext.chapter = chapter
-                    let name = await evaluate(rules.chapterName, in: fragment, context: itemContext)
-                    itemContext.variables = name.variables
-                    chapter.title = name.joinedString ?? ""
-                    itemContext.chapter = chapter
-                    let url = await evaluate(rules.chapterUrl, in: fragment, context: itemContext)
-                    itemContext.variables = url.variables
-                    chapter.url = (fragment.isHTML ? url.leadingString : url.joinedString) ?? ""
-                    itemContext.chapter = chapter
-                    let info = await evaluate(rules.updateTime, in: fragment, context: itemContext)
-                    itemContext.variables = info.variables
-                    let volume = await evaluate(rules.isVolume, in: fragment, context: itemContext)
-                    itemContext.variables = volume.variables
-                    chapter.isVolume = truthy(volume.joinedString)
-                    chapter.tag = nonempty(info.joinedString)
-                    if nonempty(chapter.url) == nil {
-                        chapter.url = chapter.isVolume ? "#volume-\(chapters.count)" : canonicalURL
+                let items = list.listItems(rule: listRule)
+                if !items.isEmpty {
+                    let cancellation = RuleExecutionCancellation()
+                    let baseURL = document.baseURL
+                    let finalURL = response.finalURL
+                    let bookURL = book.bookUrl
+                    let pageContextSnapshot = pageContext
+                    let initialCount = chapters.count
+                    let parsed = try await withTaskCancellationHandler {
+                        try await RuleExecutionWorker.runRule {
+                            var pageChapters: [BookChapter] = []
+                            var pageDiagnostics: [RuleDiagnostic] = []
+                            pageChapters.reserveCapacity(items.count)
+                            for item in items {
+                                try cancellation.check()
+                                let fragment = PageDocument(value: item, baseURL: baseURL, isFragment: true)
+                                var itemContext = pageContextSnapshot
+                                itemContext.cancellation = cancellation
+                                var chapter = BookChapter(url: "", title: "", bookUrl: bookURL, index: 0)
+                                chapter.baseUrl = canonicalURL
+                                itemContext.chapter = chapter
+                                let name = evaluateSynchronously(rules.chapterName, in: fragment, context: itemContext)
+                                itemContext.variables = name.variables
+                                chapter.title = name.joinedString ?? ""
+                                itemContext.chapter = chapter
+                                let url = evaluateSynchronously(rules.chapterUrl, in: fragment, context: itemContext)
+                                itemContext.variables = url.variables
+                                chapter.url = (fragment.isHTML && !directAudio ? url.leadingString : url.joinedString) ?? ""
+                                itemContext.chapter = chapter
+                                let info = evaluateSynchronously(rules.updateTime, in: fragment, context: itemContext)
+                                itemContext.variables = info.variables
+                                let volume = evaluateSynchronously(rules.isVolume, in: fragment, context: itemContext)
+                                itemContext.variables = volume.variables
+                                chapter.isVolume = truthy(volume.joinedString)
+                                chapter.tag = nonempty(info.joinedString)
+                                if nonempty(chapter.url) == nil {
+                                    chapter.url = chapter.isVolume ? "#volume-\(initialCount + pageChapters.count)" : canonicalURL
+                                }
+                                itemContext.chapter = chapter
+                                let vip = evaluateSynchronously(rules.isVip, in: fragment, context: itemContext)
+                                itemContext.variables = vip.variables
+                                chapter.isVip = truthy(vip.joinedString)
+                                itemContext.chapter = chapter
+                                let pay = evaluateSynchronously(rules.isPay, in: fragment, context: itemContext)
+                                itemContext.variables = pay.variables
+                                pageDiagnostics += [name, url, volume, vip, pay, info].flatMap(\.diagnostics)
+                                guard nonempty(chapter.title) != nil else { continue }
+                                // A playlist is not a single URL. Keep it intact so each
+                                // segment can later resolve against the saved TOC base.
+                                let playlist = directAudio && (chapter.url.hasPrefix("[") || chapter.url.contains(where: \.isNewline))
+                                if !playlist { chapter.url = resolve(chapter.url, against: finalURL) }
+                                chapter.isPay = truthy(pay.joinedString)
+                                chapter.variable = encodeVariables(itemContext.variables)
+                                pageChapters.append(chapter)
+                            }
+                            return (pageChapters, pageDiagnostics)
+                        }
+                    } onCancel: {
+                        cancellation.cancel()
                     }
-                    itemContext.chapter = chapter
-                    let vip = await evaluate(rules.isVip, in: fragment, context: itemContext)
-                    itemContext.variables = vip.variables
-                    chapter.isVip = truthy(vip.joinedString)
-                    itemContext.chapter = chapter
-                    let pay = await evaluate(rules.isPay, in: fragment, context: itemContext)
-                    itemContext.variables = pay.variables
-                    diagnostics += [name, url, volume, vip, pay, info].flatMap(\.diagnostics)
-                    guard nonempty(chapter.title) != nil else { continue }
-                    chapter.url = resolve(chapter.url, against: response.finalURL)
-                    chapter.isPay = truthy(pay.joinedString)
-                    chapter.variable = encodeVariables(itemContext.variables)
-                    chapters.append(chapter)
+                    chapters += parsed.0
+                    diagnostics += parsed.1
                 }
                 let next = await evaluate(rules.nextTocUrl, in: document, context: pageContext)
                 diagnostics += next.diagnostics
@@ -544,11 +590,15 @@ public struct NetworkBookService: Sendable {
         if chapter.isVolume, chapter.url.hasPrefix(chapter.title) {
             return .init(content: chapter.tag ?? "")
         }
+        let isAudio = source.bookSourceType == 1
         guard let rules = source.ruleContent,
               let contentRule = nonempty(rules.content) else {
+            if isAudio {
+                return .init(title: chapter.title, content: chapter.url, lyric: chapter.audioLyric)
+            }
             return .init(diagnostics: [diagnostic(
-                code: source.bookSourceType == 1 ? "content.media_unsupported" : "content.configuration",
-                message: source.bookSourceType == 1 ? "此书源直接返回音频章节地址，当前阅读器尚不支持音频播放。" : "书源缺少正文规则",
+                code: "content.configuration",
+                message: "书源缺少正文规则",
                 rule: chapter.url
             )])
         }
@@ -600,8 +650,10 @@ public struct NetworkBookService: Sendable {
                 execution.variables = content.variables
                 contentVariables = execution.variables
                 var pageContent = content.strings.filter { !$0.isEmpty }.joined(separator: "\n")
-                pageContent = ChapterImageParser().normalize(pageContent, baseURL: response.finalURL,
-                    allowBareURLs: source.bookSourceType == 2 || rules.imageStyle?.uppercased() == "FULL")
+                if !isAudio {
+                    pageContent = ChapterImageParser().normalize(pageContent, baseURL: response.finalURL,
+                        allowBareURLs: source.bookSourceType == 2 || rules.imageStyle?.uppercased() == "FULL")
+                }
                 if source.bookSourceType == 0 || source.bookSourceType == 2 {
                     pageContent = ChapterHTMLFormatter().format(pageContent, baseURL: response.finalURL)
                 }
@@ -659,7 +711,9 @@ public struct NetworkBookService: Sendable {
             let value = await evaluate(rules.title, in: firstDocument, context: execution)
             diagnostics += value.diagnostics
             title = nonempty(value.joinedString)
+            execution.variables = value.variables
         }
+        if isAudio { content = AudioBookSourceResolver.extractAudioMarkup(content) }
         if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !chapter.isVolume {
             diagnostics.append(diagnostic(code: "content.empty", message: "正文规则未解析到内容", rule: contentRule))
         }
@@ -667,6 +721,7 @@ public struct NetworkBookService: Sendable {
             title: title,
             content: content,
             supplementalContent: supplemental,
+            lyric: isAudio ? nonempty(execution.variables["lyric"]) ?? chapter.audioLyric : nil,
             diagnostics: diagnostics,
             pagesVisited: visited.count
         )
@@ -682,7 +737,7 @@ public struct NetworkBookService: Sendable {
         guard let rules = source.ruleReview, rules.supportsChapterComments else {
             throw RuleEngineError.invalidInput(rule: "ruleReview", expected: "书源缺少评论地址或内容规则")
         }
-        var prepared = try prepareCommentsRequest(book: book, chapter: chapter, source: source, destination: .comments)
+        var prepared = try await prepareCommentsRequest(book: book, chapter: chapter, source: source, destination: .comments)
         let firstURL = prepared.url
         if let nextPageURL {
             guard nonempty(rules.nextReviewUrl) != nil, let url = ReviewPageAddress.normalized(nextPageURL),
@@ -801,35 +856,47 @@ public struct NetworkBookService: Sendable {
         guard source.ruleReview?.supportsChapterCommentsPage == true else {
             throw RuleEngineError.invalidInput(rule: "ruleReview", expected: "书源未提供可直接打开的评论网页")
         }
-        let prepared = try prepareCommentsRequest(book: book, chapter: chapter, source: source, destination: .browser)
+        let prepared = try await prepareCommentsRequest(book: book, chapter: chapter, source: source, destination: .browser)
         try Task.checkCancellation()
         return prepared.url
     }
 
     private func prepareCommentsRequest(book: Book, chapter: BookChapter, source: BookSource,
-                                        destination: LegadoURLBuilder.Destination) throws -> PreparedRequest {
+                                        destination: LegadoURLBuilder.Destination) async throws -> PreparedRequest {
         try Task.checkCancellation()
         guard !chapter.isVolume, source.id == book.origin, chapter.bookUrl == book.bookUrl else {
             throw RuleEngineError.invalidInput(rule: chapter.url, expected: "章节与当前书籍或书源不匹配")
         }
-        var variables = decodeVariables(book.variable).merging(decodeVariables(chapter.variable)) { _, local in local }
-        if let official = OfficialCommentChapter.resolve(book: book, chapter: chapter) {
-            variables["reviewChapterId"] = official.chapterID
-            if let bookID = official.bookID { variables["reviewBookId"] = bookID }
-        }
-        // The browser uses its own login session. Source-wide HTTP credentials belong
-        // only to native requests. Explicit per-page headers are checked by the builder.
-        let headers = destination == .browser ? [:] : try BookSourceHeaderResolver().resolve(source)
-        let prepared = try urlBuilder.prepare(source.ruleReview?.reviewUrl ?? "",
-            context: .init(page: 1, variables: variables, source: source, book: book, chapter: chapter),
-            baseURL: URL(string: source.bookSourceUrl), defaultHeaders: headers,
-            destination: destination)
-        let url = prepared.url
-        guard ["http", "https"].contains(url.scheme?.lowercased()), nonempty(url.host) != nil,
-              url.user == nil, url.password == nil else {
-            throw RuleEngineError.invalidInput(rule: "ruleReview.reviewUrl", expected: "评论地址必须是有效的 HTTP 或 HTTPS 网址")
-        }
-        return prepared
+        let cancellation = RuleExecutionCancellation()
+        return try await withTaskCancellationHandler {
+            try await RuleExecutionWorker.run {
+                var variables = decodeVariables(book.variable).merging(decodeVariables(chapter.variable)) { _, local in local }
+                if let official = OfficialCommentChapter.resolve(book: book, chapter: chapter) {
+                    variables["reviewChapterId"] = official.chapterID
+                    if let bookID = official.bookID { variables["reviewBookId"] = bookID }
+                }
+                // The browser uses its own login session. Source-wide HTTP credentials belong
+                // only to native requests. Explicit per-page headers are checked by the builder.
+                let headers = destination == .browser ? [:] : try BookSourceHeaderResolver().resolve(
+                    source,
+                    cancellation: cancellation,
+                    requestTimeout: nil,
+                    variables: variables
+                )
+                var context = URLTemplateContext(page: 1, variables: variables, source: source, book: book, chapter: chapter)
+                context.cancellation = cancellation
+                let prepared = try urlBuilder.prepare(source.ruleReview?.reviewUrl ?? "",
+                    context: context,
+                    baseURL: URL(string: source.bookSourceUrl), defaultHeaders: headers,
+                    destination: destination)
+                let url = prepared.url
+                guard ["http", "https"].contains(url.scheme?.lowercased()), nonempty(url.host) != nil,
+                      url.user == nil, url.password == nil else {
+                    throw RuleEngineError.invalidInput(rule: "ruleReview.reviewUrl", expected: "评论地址必须是有效的 HTTP 或 HTTPS 网址")
+                }
+                return prepared
+            }
+        } onCancel: { cancellation.cancel() }
     }
 
     private func evaluateReviewRule(_ rule: String?, document: PageDocument, listMode: Bool = false,
@@ -851,12 +918,28 @@ public struct NetworkBookService: Sendable {
         context: URLTemplateContext? = nil,
         contentRules: ContentRule? = nil
     ) async throws -> HTTPResponse {
-        var prepared = try urlBuilder.prepare(
-            value,
-            context: context ?? .init(source: source),
-            baseURL: baseURL ?? URL(string: source.bookSourceUrl),
-            defaultHeaders: try BookSourceHeaderResolver().resolve(source)
-        )
+        let cancellation = RuleExecutionCancellation()
+        let timeout = min(max(Double(source.respondTime) / 1_000, 5), 180)
+        var prepared = try await withTaskCancellationHandler {
+            try await RuleExecutionWorker.run {
+                var templateContext = context ?? .init(source: source)
+                templateContext.cancellation = cancellation
+                if templateContext.requestTimeout == nil { templateContext.requestTimeout = timeout }
+                let headers = try BookSourceHeaderResolver().resolve(
+                    source,
+                    cancellation: cancellation,
+                    requestTimeout: templateContext.requestTimeout,
+                    maximumResponseBytes: templateContext.maximumResponseBytes,
+                    variables: templateContext.variables
+                )
+                return try urlBuilder.prepare(
+                    value,
+                    context: templateContext,
+                    baseURL: baseURL ?? URL(string: source.bookSourceUrl),
+                    defaultHeaders: headers
+                )
+            }
+        } onCancel: { cancellation.cancel() }
         if prepared.useWebView {
             if prepared.webJavaScript == nil { prepared.webJavaScript = contentRules?.webJs }
             prepared.sourceRegex = nonempty(contentRules?.sourceRegex)
@@ -896,6 +979,27 @@ public struct NetworkBookService: Sendable {
             )
         }
         return await engine.evaluate(rule, in: document.value, listMode: listMode, context: context)
+    }
+
+    private func evaluateSynchronously(
+        _ rule: String?,
+        in document: PageDocument,
+        listMode: Bool = false,
+        context: RuleExecutionContext = .init()
+    ) -> RuleEvaluation {
+        guard let rule = nonempty(rule) else { return .init(variables: context.variables) }
+        var context = context
+        context.isHTMLFragment = document.isFragment
+        if document.isHTML {
+            return engine.evaluateSynchronously(
+                rule,
+                inText: document.value.stringValue,
+                baseURL: document.baseURL,
+                listMode: listMode,
+                context: context
+            )
+        }
+        return engine.evaluateSynchronously(rule, in: document.value, listMode: listMode, context: context)
     }
 
     private func resolve(_ value: String, against baseURL: URL) -> String {
@@ -948,14 +1052,19 @@ public struct NetworkBookService: Sendable {
         var isFragment = false
 
         init(response: HTTPResponse) {
-            if let json = response.decodedJSON {
+            let (text, json) = response.decodeTextAndJSON()
+            self.init(text: text, json: json, baseURL: response.finalURL.absoluteString)
+        }
+
+        init(text: String, json: JSONValue?, baseURL: String) {
+            if let json {
                 value = json
                 isHTML = false
             } else {
-                value = .string(response.decodedText)
+                value = .string(text)
                 isHTML = true
             }
-            baseURL = response.finalURL.absoluteString
+            self.baseURL = baseURL
         }
 
         init(value: JSONValue, baseURL: String, isFragment: Bool = false) {

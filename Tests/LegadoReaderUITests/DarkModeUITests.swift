@@ -23,6 +23,42 @@ final class DarkModeUITests: XCTestCase {
         XCTAssertTrue(scroll.waitForExistence(timeout: 5))
     }
 
+    func testLegacyTabBarRestoresAfterOpeningAndClosingBook() {
+        continueAfterFailure = false
+        let app = launch([
+            "-defaultHomePage", "bookshelf", "-themeMode", "1", "-pageAnim", "0",
+            "-uiLegacyCompatibility"
+        ])
+        let shelfTab = app.tabBars.buttons["书架"]
+        XCTAssertTrue(shelfTab.waitForExistence(timeout: 20))
+        XCTAssertTrue(shelfTab.isHittable)
+
+        let book = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS %@ AND NOT label BEGINSWITH %@", "群星沉默时", "继续阅读"
+        )).firstMatch
+        XCTAssertTrue(book.waitForExistence(timeout: 15))
+        book.tap()
+
+        let body = app.textViews["reader.text"]
+        XCTAssertTrue(body.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.tabBars.buttons["书架"].exists && app.tabBars.buttons["书架"].isHittable)
+
+        body.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let back = app.buttons["返回"]
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        back.tap()
+
+        for title in ["书架", "发现", "统计", "我的"] {
+            let tab = app.tabBars.buttons[title]
+            XCTAssertTrue(tab.waitForExistence(timeout: 10), "Tab \(title) should reappear after exiting book")
+            XCTAssertTrue(tab.isHittable, "Tab \(title) should be interactive after exiting book")
+        }
+        app.tabBars.buttons["发现"].tap()
+        XCTAssertTrue(app.staticTexts["下一本好书，在这里遇见"].waitForExistence(timeout: 10))
+        app.tabBars.buttons["书架"].tap()
+        XCTAssertTrue(app.staticTexts["阅读，让时间有了形状"].waitForExistence(timeout: 10))
+    }
+
     func testPrimaryActionsKeepDarkFillInBothAppearances() throws {
         continueAfterFailure = false
         for theme in ["2", "1"] {
@@ -225,6 +261,34 @@ final class DarkModeUITests: XCTestCase {
         let toolbar = try luminances(done, in: app)
         XCTAssertGreaterThanOrEqual((toolbar[toolbar.count * 98 / 100] + 0.05) / (toolbar[toolbar.count * 2 / 100] + 0.05), 4.5)
         attach(app, name: "Readable photo error on black canvas")
+    }
+
+    func testReaderToolbarContrastWhenAppAndBookUseDifferentAppearances() throws {
+        continueAfterFailure = false
+        for (appTheme, bookTheme) in [("1", "night"), ("2", "preset1")] {
+            let app = launch(["-uiDemoReader", "-uiDemoReaderMenu", "-defaultHomePage", "bookshelf",
+                              "-themeMode", appTheme, "-readerTheme", bookTheme, "-linkReadingAppearance", "NO",
+                              "-readerUseBackgroundImage", "NO"])
+            XCTAssertTrue(app.buttons["目录"].waitForExistence(timeout: 15))
+            for title in ["目录", "朗读", "外观", "设置", "下一章"] {
+                let values = try luminances(app.buttons[title], in: app)
+                let low = values[values.count * 2 / 100]
+                let high = values[values.count * 98 / 100]
+                XCTAssertGreaterThanOrEqual((high + 0.05) / (low + 0.05), 4.5, "\(bookTheme) · \(title)")
+                let background = values[values.count / 2]
+                if bookTheme == "night" {
+                    XCTAssertLessThan(background, 0.15, title)
+                } else {
+                    XCTAssertGreaterThan(background, 0.6, title)
+                }
+            }
+            attach(app, name: "Reader toolbar \(bookTheme) with app theme \(appTheme)")
+            app.buttons["返回"].tap()
+            XCTAssertTrue(app.tabBars.buttons["书架"].waitForExistence(timeout: 5))
+            let shelf = try luminances(app, in: app)
+            XCTAssertEqual(shelf[shelf.count / 2] < 0.15, appTheme == "2", "Bookshelf should restore the app appearance")
+            app.terminate()
+        }
     }
 
     func testNightReaderMenusAndSettings() throws {

@@ -21,8 +21,11 @@ struct ReplaceRuleManagementView: View {
     var body: some View {
         List {
             if library.rules.isEmpty {
-                ReadingUnavailableView("还没有净化规则", systemImage: "wand.and.stars", description: Text("新建规则，或导入 Legado 净化规则。"))
-                Button("新建规则", systemImage: "plus") { edit(library.newRule()) }
+                Section {
+                    ReadingUnavailableView("还没有净化规则", systemImage: "wand.and.stars", description: Text("新建规则，或导入 Legado 净化规则。"))
+                    Button("新建规则", systemImage: "plus") { edit(library.newRule()) }
+                        .foregroundStyle(ReadingTheme.accent)
+                }
             } else {
                 Section {
                     ReadingLabeledContent("已启用", value: "\(library.rules.filter(\.isEnabled).count) / \(library.rules.count)")
@@ -108,7 +111,7 @@ private struct ReplaceRuleTextImportView: View {
     var body: some View {
         ReadingNavigationStack {
             VStack(alignment: .leading, spacing: 12) {
-                Text("粘贴净化规则 JSON、HTTP(S) 链接或 Legado 净化规则深链。").font(.footnote).foregroundStyle(.secondary)
+                Text("支持 JSON、URL 或阅读口令，也可粘贴 Legado 净化规则深链。").font(.footnote).foregroundStyle(.secondary)
                 SyntaxCodeEditor(text: $value, language: .json)
             }.padding()
             .navigationTitle("导入净化规则").navigationBarTitleDisplayMode(.inline)

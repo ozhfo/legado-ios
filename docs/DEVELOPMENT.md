@@ -9,6 +9,18 @@
 
 在独立仓库根目录打开 `Legado.xcodeproj`，选择 `Legado` Scheme。真机运行需要自行设置签名团队；请勿将证书或描述文件提交到仓库。
 
+## iCloud Drive 自动目录
+
+默认构建兼容无 iCloud 权限的签名，用户可通过系统目录选择器授权。需要让 TestFlight 用户直接使用「iCloud Drive/Legado」时，发布团队应为 App ID 启用 iCloud Documents，在开发者账户关联容器 `iCloud.com.epiboly.legado`，并为归档构建设置 `LEGADO_CLOUD_ENTITLEMENTS=App/LegadoCloud.entitlements`。确认签名描述文件包含对应权限。若使用其他容器，请同步调整 entitlements、Info.plist 中的 NSUbiquitousContainers 和 DriveFolder.containerID。
+
+首次选择 iCloud Drive 时，应用检查容器是否可用。系统将容器内的 `Documents` 显示为 Legado，备份和进度分别位于其下的 `LegadoBackups` 和 `bookProgress`。首次写入后在「文件」中确认。已授权的自选目录继续使用，原文件不会自动迁移。自动目录暂时不可用时会报告错误，避免静默写到其他位置。
+
+## 阅读外观备份
+
+本机和自动备份共用 `LibraryBackupArchive`。关闭「包含阅读外观和背景图」时继续写入版本 1。开启后写入版本 2，`snapshot.preferences` 保存允许迁移的排版及配色，`backgrounds/` 只接受内置预设的日间和夜间 JPEG，每张最多 16 MiB。外观与本地电子书的开关独立。旧版应用无法打开版本 2 的备份。
+
+恢复时先校验附件，再由用户在该份备份的预览中选择是否恢复外观。勾选后先检查配色并准备背景图，书库合并成功后才替换对应的本机设置。自定义字体路径、设备亮度、云备份配置和文件夹授权均不迁移。
+
 ## 代码结构
 
 | 路径 | 用途 |
@@ -70,6 +82,7 @@ sh scripts/prepare-source-import-fixture.sh "$LEGADO_TEST_DEVICE"
 xcodebuild -project Legado.xcodeproj -scheme LegadoReaderUITests \
   -destination "platform=iOS Simulator,id=$LEGADO_TEST_DEVICE" \
   -only-testing:LegadoReaderUITests/ReaderScrollGestureTests/testFontPickerInstallsSelectedTrueTypeFile \
+  -only-testing:LegadoReaderUITests/ReaderScrollGestureTests/testLocalLibraryBackupCanExportAndRestoreFromFiles \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testJSONFilePickerOffersOpenAndImportsSelectedFiles \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testBookshelfFilePickerImportsTXTAndEPUBAndDisablesJSON \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testFileManagementFilePickerImportsTXTAndEPUBAndDisablesJSON \
@@ -90,6 +103,15 @@ RSS 界面回归还验证正文的手动刷新确实重新请求网络。核心�
 
 搜索调度与缓存回归见 `Tests/LegadoCoreTests/SearchPerformanceTests.swift`，包括复杂书源限流和普通书源的及时执行；这些测试验证行为，不提供真实网络速度排名。
 
+## iPhone Duo 与可变窗口
+
+用 Xcode 27.1 或更新版本构建，在 iOS 27.1 及以上读取 SwiftUI 的折痕区域。旧 SDK 保留按窗口尺寸排版的路径，最低部署版本仍为 iOS 15。布局和交互参考了 [happyhaha1 的 iPhone Duo 适配](https://github.com/happyhaha1/legado-ios/commit/14c7d2c18ced5569b6ddd5b1f8553f2395354962)。
+
+- 在「外观 → 阅读布局」选择自动、单页或双页。双页用于分页文字，页码和朗读范围以一屏为单位。窗口较窄或字号、边距太大时回到单页。滚动和漫画保持各自的阅读方式。
+- 书架网格默认按宽度显示 2 到 6 列。用户已经选择的固定列数继续生效。
+- GitHub Actions 的 `iPhone Duo` 工作流在 `feat/iphone-duo` 分支推送时运行，也支持手动触发。测试使用演示数据。横折界面测试用 Debug 参数 `-uiTabletopRegression` 注入模拟折痕，只验证上下分区和翻页时控件的位置。
+- 在 Device Hub 手动切换外屏、内屏、分屏和半折姿态。翻到正文中段再展开、合拢，检查原文仍然可见。再从右页书签跳转并合拢，检查落点。分别在纵折和横折时打开菜单，检查进度条避开折痕、下屏工具栏不随正文翻动。重复检查含插图章节、滚动阅读和朗读。
+
 ## 演示与公开截图
 
 模拟器启动参数 `-uiDemo` 使用演示书架；`-uiDemoReader` 打开演示阅读页，`-uiDemoTab settings` 打开「我的」，`-uiDemoAbout` 打开关于页。部分演示入口仍保留 `settings` 参数名以兼容测试脚本。
@@ -108,17 +130,13 @@ python3 scripts/export-open-source.py /tmp/legado-ios-open-source
 
 ## 维护应用源
 
-`docs/altstore.json` 是 AltStore Classic、SideStore 和 LiveContainer 共用的应用源，固定地址为：
+`docs/altstore.json` 和正式版 Release 附件 `source.json` 使用同一份内容。客户端可订阅[仓库应用源](https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json)或[最新 Release 应用源](https://github.com/Aminark/legado-ios/releases/latest/download/source.json)。
 
-```text
-https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json
-```
-
-源仅列出最新正式版，同时提供 `versions` 和旧客户端使用的顶层版本字段。版本号、构建号、最低 iOS 版本和隐私权限从实际 IPA 的 `Info.plist` 读取，下载地址、发布日期和更新说明来自 GitHub Release。目前由维护者在发布正式版后手动运行生成脚本并提交源文件。
+源仅列出最新正式版，同时提供 `versions` 和旧客户端使用的顶层版本字段。版本号、构建号、最低 iOS 版本和隐私权限从实际 IPA 的 `Info.plist` 读取，下载地址、发布日期和更新说明来自 GitHub Release。
 
 1. 新版发布时，先在 Release 草稿中上传唯一的未签名 `.ipa`，再发布正式版。
-2. 下载 GitHub 标记的 latest 正式版元数据及 IPA，运行下方生成与测试命令，检查 `docs/altstore.json` 差异后提交到 `main`。
-3. 源文件发布后，客户端刷新源即可获取该版本的下载与更新入口。只提交源码或上传未发布的草稿不会更新应用源。
+2. 发布后，GitHub Actions 的 `Update AltStore Source` 工作流读取 latest 正式版及其 IPA，校验后上传 `source.json`，并将相同内容同步到默认分支的 `docs/altstore.json`。
+3. 检查工作流结果并刷新客户端应用源。如果需要补发，可在工作流页面选择默认分支并点击 `Run workflow`。也可以按下方命令手动生成与上传。
 
 本地生成（需要 Python 3.9+；获取 Release 元数据时使用已登录的 GitHub CLI）：
 
@@ -129,12 +147,21 @@ source_release_tag=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[
 gh release download "$source_release_tag" --repo Aminark/legado-ios \
   --pattern '*.ipa' --dir "$source_update_dir"
 python3 scripts/update-altstore-source.py \
-  --ipa "$source_update_dir/legado-ios-v0.1.15-build21-unsigned.ipa" \
-  --release "$source_update_dir/release.json"
+  --ipa "$source_update_dir/"*.ipa \
+  --release "$source_update_dir/release.json" \
+  --output "$source_update_dir/source.json"
 python3 -m unittest discover -s scripts/tests -v
+cp "$source_update_dir/source.json" docs/altstore.json
+git diff -- docs/altstore.json
 ```
 
-请将示例 IPA 文件名换成实际下载的附件名。脚本会核对包标识、Release 标签与 IPA 版本、文件大小，以及 Release 提供的 SHA-256（如有），避免源指向与本地检查不一致的包。当前生成器针对本项目无扩展、无额外 entitlement 的未签名 IPA；改用签名包、增加扩展或 entitlement 时，需要同步完善权限提取，生成器会拒绝带签名资源、描述文件或扩展的 IPA。
+确认版本及差异后，将源添加到该版本的 Release 附件：
+
+```sh
+gh release upload "$source_release_tag" "$source_update_dir/source.json" --repo Aminark/legado-ios
+```
+
+脚本会核对包标识、Release 标签与 IPA 版本、文件大小，以及 Release 提供的 SHA-256（如有），避免源指向与本地检查不一致的包。当前生成器针对本项目无扩展、无额外 entitlement 的未签名 IPA；改用签名包、增加扩展或 entitlement 时，需要同步完善权限提取，生成器会拒绝带签名资源、描述文件或扩展的 IPA。
 
 发布后检查固定地址可匿名访问、图标和截图能正常加载，并下载源中 IPA 再核对大小、摘要和版本。客户端的添加源、安装、更新与签名流程需分别实测；源文件校验通过不代表已完成真机安装验证。
 

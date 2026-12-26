@@ -11,6 +11,131 @@ final class RuleEditorUITests: XCTestCase {
         checkChapterComments(in: app, reader: reader)
     }
 
+    func testAutomaticBackupStoragePicker() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoOtherSettings"]
+        app.launch()
+        let entry = app.buttons["自动备份"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        let location = app.buttons["backup.location"]
+        XCTAssertTrue(location.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textFields["账号"].exists)
+        let automatic = app.switches["开启自动备份"]
+        let includeFiles = app.switches["包含本地 TXT 和 EPUB"]
+        XCTAssertTrue(automatic.exists && includeFiles.exists)
+        let initial = includeFiles.value as? String
+        includeFiles.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        let changed = includeFiles.value as? String
+        XCTAssertNotEqual(initial, changed)
+        attach(app, name: "Shared backup policy")
+        location.tap()
+        XCTAssertTrue(app.buttons["iCloud Drive"].waitForExistence(timeout: 5))
+        let original = app.buttons["WebDAV"].isSelected ? "WebDAV" : "iCloud Drive"
+        app.buttons["iCloud Drive"].tap()
+        let choose = app.buttons["选择 iCloud Drive 文件夹"]
+        XCTAssertTrue(choose.waitForExistence(timeout: 5) || app.buttons["更换文件夹"].exists || app.staticTexts["iCloud Drive / Legado"].exists)
+        XCTAssertFalse(automatic.exists)
+        attach(app, name: "Storage location")
+        app.navigationBars["存储位置"].buttons.firstMatch.tap()
+        XCTAssertTrue(location.waitForExistence(timeout: 5))
+        XCTAssertEqual(includeFiles.value as? String, changed)
+        XCTAssertTrue(app.switches["同步单本阅读进度"].exists)
+        location.tap()
+        app.buttons["WebDAV"].tap()
+        XCTAssertTrue(app.textFields["账号"].waitForExistence(timeout: 3))
+        XCTAssertFalse(choose.exists)
+        app.buttons[original].tap()
+        app.navigationBars["存储位置"].buttons.firstMatch.tap()
+        XCTAssertTrue(includeFiles.waitForExistence(timeout: 5))
+        XCTAssertEqual(includeFiles.value as? String, changed)
+        includeFiles.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertEqual(includeFiles.value as? String, initial)
+    }
+
+    func testCloudReadingUsesAndroidTitleThenSavesLocalReread() throws {
+        guard let fixture = ProcessInfo.processInfo.environment["LEGADO_SEARCH_FLOW_FIXTURE_URL"],
+              let url = URL(string: fixture), url.host == "127.0.0.1" else { throw XCTSkip("需要本地搜索回归服务") }
+        let setup = XCUIApplication()
+        setup.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoOtherSettings"]
+        setup.launch()
+        setup.buttons["自动备份"].tap()
+        setup.buttons["backup.location"].tap()
+        if !setup.buttons["WebDAV"].isSelected { throw XCTSkip("当前模拟器正在使用其他存储位置") }
+        let address = setup.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH %@", "服务器地址")).firstMatch
+        XCTAssertTrue(address.waitForExistence(timeout: 10))
+        let endpoint = url.deletingLastPathComponent().appendingPathComponent("dav").absoluteString
+        if let value = address.value as? String, value != address.placeholderValue, !value.isEmpty, value != endpoint {
+            throw XCTSkip("当前模拟器已连接其他 WebDAV 账号")
+        }
+        if address.value as? String != endpoint { address.tap(); address.typeText(endpoint + "\n") }
+        let user = setup.textFields["账号"]
+        if user.value as? String != "fixture" { user.tap(); user.typeText("fixture\n") }
+        let password = setup.secureTextFields.firstMatch
+        if password.value as? String == password.placeholderValue || (password.value as? String ?? "").isEmpty {
+            password.tap(); password.typeText("fixture\n")
+        }
+        setup.navigationBars["存储位置"].buttons.firstMatch.tap()
+        setup.navigationBars["自动备份"].buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(setup.navigationBars["其他设置"].waitForExistence(timeout: 5))
+        setup.terminate()
+
+        let app = try openSearchFixtureBook(pageAnimation: "0", addToShelf: true, extraArguments: ["-webdavReadingProgress", "YES"])
+        let body = app.textViews["reader.text"]
+        let banner = app.buttons["查看云端阅读位置"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 15))
+        banner.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "渡口")).firstMatch.exists)
+        app.buttons["从云端位置继续"].tap()
+        let arrived = NSPredicate { _, _ in (body.value as? String ?? "").contains("船家在渡口拾到了那枚铜钱") }
+        wait(for: [expectation(for: arrived, evaluatedWith: nil)], timeout: 10)
+        func showMenu() {
+            if !app.buttons["更多"].isHittable { body.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap() }
+        }
+        showMenu()
+        let previous = app.buttons["上一章"]
+        XCTAssertTrue(previous.waitForExistence(timeout: 5))
+        XCTAssertTrue(previous.isEnabled, app.debugDescription)
+        previous.tap()
+        let reread = NSPredicate { _, _ in (body.value as? String ?? "").contains("这是搜索分页回归的合成正文") }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: reread, object: nil)], timeout: 10),
+                       .completed, app.debugDescription)
+        showMenu()
+        app.buttons["更多"].tap()
+        app.buttons["跨设备续读"].tap()
+        XCTAssertTrue(app.staticTexts["已保存本机进度"].waitForExistence(timeout: 10))
+    }
+
+    func testChapterPreviewCanBeCancelledBeforeConfirmingSourceSwitch() throws {
+        let app = try openSearchFixtureBook(pageAnimation: "0", addToShelf: true)
+        let body = app.textViews["reader.text"]
+        let change = app.buttons["reader.changeSource"]
+        func openCandidate() {
+            if !change.isHittable {
+                body.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
+            XCTAssertTrue(change.waitForExistence(timeout: 10))
+            change.tap()
+            let candidate = app.buttons.matching(NSPredicate(
+                format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "sourceSwitch.candidate.", "搜索延迟回归源"
+            )).firstMatch
+            XCTAssertTrue(candidate.waitForExistence(timeout: 20))
+            candidate.tap()
+            let excerpt = app.staticTexts["sourceSwitch.excerpt"]
+            XCTAssertTrue(excerpt.waitForExistence(timeout: 15))
+            XCTAssertTrue(excerpt.label.contains("候选版本"))
+        }
+        XCTAssertTrue(body.waitForExistence(timeout: 15))
+        openCandidate()
+        app.buttons["取消"].tap()
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        XCTAssertFalse((body.value as? String ?? "").contains("候选版本"))
+        openCandidate()
+        app.buttons["sourceSwitch.confirm"].tap()
+        let changed = NSPredicate { _, _ in (body.value as? String)?.contains("候选版本") == true }
+        wait(for: [expectation(for: changed, evaluatedWith: nil)], timeout: 15)
+    }
+
     func testContinuousReaderOpensCommentsForTappedChapter() throws {
         let app = try openSearchFixtureBook(pageAnimation: "3")
         XCTAssertTrue(app.collectionViews["reader.continuous"].waitForExistence(timeout: 15))
@@ -31,7 +156,30 @@ final class RuleEditorUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["船家的动作正好呼应了第一章。"].exists)
     }
 
-    private func openSearchFixtureBook(pageAnimation: String) throws -> XCUIApplication {
+    func testCachedOnlineBookResumesFromBookshelf() throws {
+        let app = try openSearchFixtureBook(pageAnimation: "0", addToShelf: true)
+        let body = app.textViews["reader.text"]
+        XCTAssertTrue(body.waitForExistence(timeout: 15))
+        body.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        app.buttons["下一章"].tap()
+        let secondChapter = NSPredicate { _, _ in
+            body.exists && (body.value as? String)?.contains("船家在渡口拾到了那枚铜钱。") == true
+        }
+        wait(for: [expectation(for: secondChapter, evaluatedWith: nil)], timeout: 15)
+        body.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        app.buttons["返回"].tap()
+        XCTAssertTrue(app.navigationBars["书籍详情"].waitForExistence(timeout: 10))
+
+        app.terminate()
+        app.launchArguments = ["-defaultHomePage", "bookshelf", "-pageAnim", "0"]
+        app.launch()
+        let resume = app.buttons["bookshelf.continue"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 15))
+        resume.tap()
+        wait(for: [expectation(for: secondChapter, evaluatedWith: nil)], timeout: 10)
+    }
+
+    private func openSearchFixtureBook(pageAnimation: String, addToShelf: Bool = false, extraArguments: [String] = []) throws -> XCUIApplication {
         guard let fixture = ProcessInfo.processInfo.environment["LEGADO_SEARCH_FLOW_FIXTURE_URL"] else {
             throw XCTSkip("Use LegadoSearchFlowUITests with scripts/fixtures/search-flow-server.py")
         }
@@ -41,7 +189,7 @@ final class RuleEditorUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-uiDemoTab", "search", "-uiLegacyCompatibility",
                                "-themeMode", "1", "-precisionSearch", "0", "-pageAnim", pageAnimation,
-                               "-uiAutomationImportURL", deepLink.string!]
+                               "-uiAutomationImportURL", deepLink.string!] + extraArguments
         app.launch()
         XCTAssertTrue(app.navigationBars["书源导入预检"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["搜索分页回归源"].exists)
@@ -82,6 +230,10 @@ final class RuleEditorUITests: XCTestCase {
         XCTAssertTrue(second.waitForExistence(timeout: 20))
         second.tap()
         XCTAssertTrue(app.buttons["开始阅读"].waitForExistence(timeout: 15))
+        if addToShelf {
+            app.buttons["加入书架"].tap()
+            XCTAssertTrue(app.buttons["已在书架"].waitForExistence(timeout: 10))
+        }
         app.buttons["开始阅读"].tap()
         return app
     }
@@ -249,6 +401,70 @@ final class RuleEditorUITests: XCTestCase {
         try exerciseLocalBookImport(fromFileManagement: true)
     }
 
+    func testTextReaderCanCollapseAndLocateNestedEPUBChapters() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoFiles",
+                               "-defaultEPUBReadingMode", "text", "-pageAnim", "0", "-bookshelfLayout", "grid3"]
+        app.launch()
+        let more = app.navigationBars["文件管理"].buttons["更多"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 15))
+        more.tap()
+        app.buttons["导入 TXT / EPUB"].firstMatch.tap()
+        openImportFixtureFolder(in: app)
+        let file = app.collectionViews["File View"].cells.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "EPUB-Book")
+        ).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 10))
+        file.tap()
+        app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "Import", "导入"])).firstMatch.tap()
+        let book = app.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH %@ AND label CONTAINS %@", "EPUB-Book", "书架：EPUB 导入测试"
+        )).firstMatch
+        XCTAssertTrue(book.waitForExistence(timeout: 15))
+        book.tap()
+
+        let text = app.textViews["reader.text"]
+        XCTAssertTrue(text.waitForExistence(timeout: 15))
+        XCTAssertTrue((text.value as? String ?? "").contains("这是 EPUB 导入后的第一章正文"))
+        func openContents() {
+            text.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.4)).tap()
+            app.buttons["目录"].tap()
+            XCTAssertTrue(app.navigationBars["目录"].waitForExistence(timeout: 5))
+        }
+        let first = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "第一章 EPUB")).firstMatch
+        let second = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "第二章 EPUB")).firstMatch
+        openContents()
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(first.isHittable && first.isSelected)
+        app.buttons["折叠正文篇"].tap()
+        XCTAssertFalse(second.exists)
+        app.buttons["折叠上卷"].tap()
+        app.buttons["关闭"].tap()
+        openContents()
+        let expandVolume = app.buttons["展开上卷"]
+        XCTAssertTrue(expandVolume.waitForExistence(timeout: 10))
+        XCTAssertTrue(expandVolume.isHittable)
+        expandVolume.tap()
+        XCTAssertFalse(second.exists)
+        app.buttons["展开正文篇"].tap()
+        second.tap()
+        let secondChapter = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value CONTAINS %@", "目录锚点跳转成功"), object: text
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [secondChapter], timeout: 10), .completed)
+
+        openContents()
+        XCTAssertTrue(second.waitForExistence(timeout: 10))
+        XCTAssertTrue(second.isHittable && second.isSelected)
+        app.buttons["折叠正文篇"].tap()
+        app.buttons["折叠上卷"].tap()
+        XCTAssertFalse(second.exists)
+        app.buttons["定位当前章节"].tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        XCTAssertTrue(second.isHittable && second.isSelected)
+    }
+
     private func exerciseLocalBookImport(fromFileManagement: Bool) throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -289,14 +505,20 @@ final class RuleEditorUITests: XCTestCase {
             json.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             XCTAssertFalse(open.exists && open.isEnabled, "JSON must not be selectable as a local book")
         }
-        txt.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
-        let uppercase = pickerFiles.matching(NSPredicate(format: "label BEGINSWITH %@", "TXT-Uppercase")).firstMatch
-        XCTAssertTrue(uppercase.waitForExistence(timeout: 5))
-        uppercase.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
         let epub = pickerFiles.matching(NSPredicate(format: "label BEGINSWITH %@", "EPUB-Book")).firstMatch
         XCTAssertTrue(epub.waitForExistence(timeout: 5))
         XCTAssertTrue(epub.isEnabled)
-        epub.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+        epub.tap()
+        txt.tap()
+        // Files exposes the last row to accessibility even when the floating
+        // tab bar covers its icon. Bring it into view before selecting it.
+        let uppercase = pickerFiles.matching(NSPredicate(format: "label BEGINSWITH %@", "TXT-Uppercase")).firstMatch
+        XCTAssertTrue(uppercase.waitForExistence(timeout: 5))
+        if !uppercase.isHittable || uppercase.frame.midY > app.frame.maxY - 100 {
+            app.collectionViews["File View"].swipeUp()
+        }
+        XCTAssertTrue(uppercase.isEnabled && uppercase.isHittable)
+        uppercase.tap()
         XCTAssertTrue(open.waitForExistence(timeout: 5))
         XCTAssertTrue(open.isEnabled)
         attach(app, name: "TXT selectable and JSON excluded")
@@ -392,6 +614,62 @@ final class RuleEditorUITests: XCTestCase {
         picker.tap()
         app.buttons[title].firstMatch.tap()
         app.navigationBars["阅读设置"].buttons.element(boundBy: 0).tap()
+    }
+
+    func testEdgeVoiceSelectionFromProfile() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-edgeTtsVoice", "zh-CN-XiaoxiaoNeural"]
+        app.launch()
+        let profile = app.tabBars.buttons["我的"]
+        XCTAssertTrue(profile.waitForExistence(timeout: 15))
+        profile.tap()
+        let settings = app.buttons["profile.waveform"]
+        for _ in 0..<6 where !settings.isHittable { app.swipeUp() }
+        settings.tap()
+
+        let picker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Edge 音色")).firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        picker.tap()
+        XCTAssertTrue(app.navigationBars["Edge 音色"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["云扬（普通话男声）"].exists)
+        let cantonese = app.buttons["晓曼（粤语女声）"]
+        for _ in 0..<4 where !cantonese.isHittable { app.swipeUp() }
+        XCTAssertTrue(cantonese.isHittable)
+        cantonese.tap()
+        XCTAssertTrue(app.navigationBars["在线朗读引擎"].waitForExistence(timeout: 5))
+        XCTAssertTrue(picker.label.contains("晓曼"))
+    }
+
+    func testSpeechEngineToolbarImportsJSONAndPlainTextFiles() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings"]
+        app.launch()
+        let settings = app.buttons["profile.waveform"]
+        XCTAssertTrue(app.tabBars.buttons["我的"].waitForExistence(timeout: 15))
+        for _ in 0..<6 where !settings.isHittable { app.swipeUp() }
+        settings.tap()
+
+        let more = app.navigationBars["在线朗读引擎"].buttons["更多"]
+        for ext in ["json", "txt"] {
+            XCTAssertTrue(more.waitForExistence(timeout: 10))
+            more.tap()
+            app.buttons["导入"].firstMatch.tap()
+            openImportFixtureFolder(in: app)
+            let file = app.collectionViews["File View"].cells.matching(
+                NSPredicate(format: "label BEGINSWITH %@", "TTS-\(ext)")
+            ).firstMatch
+            XCTAssertTrue(file.waitForExistence(timeout: 10))
+            XCTAssertTrue(file.isEnabled)
+            file.tap()
+            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "文件导入语音（\(ext)）")).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+        }
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "文件导入语音（json）")).firstMatch.exists)
+        let imported = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "文件导入语音（txt）")).firstMatch
+        imported.swipeLeft()
+        app.buttons.matching(NSPredicate(format: "label IN %@", ["删除", "Delete"])).firstMatch.tap()
     }
 
     func testJSONFilePickerOffersOpenAndImportsSelectedFiles() throws {
@@ -575,6 +853,112 @@ final class RuleEditorUITests: XCTestCase {
         attach(app, name: "Legacy rule menu export")
     }
 
+    func testSourceDeepCheckSelectAllAndDelete() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "sources"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["书源"].waitForExistence(timeout: 20))
+        app.navigationBars["书源"].buttons["更多"].tap()
+        let batchTest = app.buttons["测试书源"]
+        XCTAssertTrue(batchTest.waitForExistence(timeout: 5))
+        batchTest.tap()
+        XCTAssertTrue(app.navigationBars["书源测试"].waitForExistence(timeout: 10))
+        let deepCheck = app.buttons["选择书源并深测"]
+        XCTAssertTrue(deepCheck.waitForExistence(timeout: 5))
+        deepCheck.tap()
+        XCTAssertTrue(app.navigationBars["书源深测"].waitForExistence(timeout: 10))
+
+        let selectAll = app.buttons["deepCheck.selectAll"]
+        let deleteSelected = app.buttons["deepCheck.deleteSelected"]
+        XCTAssertTrue(selectAll.waitForExistence(timeout: 5))
+        XCTAssertTrue(deleteSelected.waitForExistence(timeout: 5))
+        XCTAssertEqual(selectAll.label, "全选")
+        XCTAssertFalse(deleteSelected.isEnabled)
+
+        // Select all -> label flips to 取消全选 and Delete button enables with count > 0.
+        selectAll.tap()
+        XCTAssertEqual(selectAll.label, "取消全选")
+        XCTAssertTrue(deleteSelected.isEnabled)
+        XCTAssertFalse(deleteSelected.label.contains("（0）"))
+
+        // Deselect all -> label flips back to 全选 and Delete disables.
+        selectAll.tap()
+        XCTAssertEqual(selectAll.label, "全选")
+        XCTAssertFalse(deleteSelected.isEnabled)
+
+        // Select all and delete -> confirmation alert removes all visible sources.
+        selectAll.tap()
+        deleteSelected.tap()
+        let alert = app.alerts["删除所选书源？"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["删除"].tap()
+
+        let emptySection = app.staticTexts["书源（0）"]
+        XCTAssertTrue(emptySection.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(deleteSelected.isEnabled)
+    }
+
+    func testEPUBEdgeTapTurnsPageWithoutOpeningMenuAndShowsPagingSettings() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoFiles", "-defaultEPUBReadingMode", "original", "-epubAnimatedPageTurn", "0"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["文件管理"].waitForExistence(timeout: 20))
+        app.buttons["更多"].firstMatch.tap()
+        app.buttons["导入 TXT / EPUB"].firstMatch.tap()
+        openImportFixtureFolder(in: app)
+        let epub = app.collectionViews["File View"].cells.matching(NSPredicate(format: "label BEGINSWITH %@", "EPUB-Book")).firstMatch
+        XCTAssertTrue(epub.waitForExistence(timeout: 10))
+        epub.tap()
+        app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "Import", "导入"])).firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["文件管理"].waitForExistence(timeout: 15))
+        app.tabBars.buttons["书架"].tap()
+        let epubBook = app.staticTexts["EPUB 导入测试"].firstMatch
+        XCTAssertTrue(epubBook.waitForExistence(timeout: 15))
+        epubBook.tap()
+
+        let web = app.webViews.firstMatch
+        XCTAssertTrue(web.waitForExistence(timeout: 20))
+        let firstChapter = web.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "这是 EPUB 导入后的第一章正文")).firstMatch
+        XCTAssertTrue(firstChapter.waitForExistence(timeout: 10))
+
+        // Dismiss initial controls by tapping the center of the reading area.
+        let backButton = app.buttons["返回书架"]
+        XCTAssertTrue(backButton.waitForExistence(timeout: 5))
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let controlsHidden = expectation(for: NSPredicate { _, _ in !backButton.exists }, evaluatedWith: nil)
+        wait(for: [controlsHidden], timeout: 5)
+
+        // Tap the far right edge through real WKWebView touch -> Readium gestures.js -> ActivatePointerObserver.
+        // Page must advance and controls MUST NOT pop open (#46).
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.50)).tap()
+        Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertFalse(backButton.exists, "Tapping the far right edge of EPUB must not open menu controls (#46)")
+        XCTAssertFalse(app.buttons["排版"].exists, "Tapping the far right edge of EPUB must not open bottom toolbar (#46)")
+
+        // Center tap opens controls cleanly.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let settingsButton = app.buttons["排版"]
+        XCTAssertTrue(settingsButton.waitForExistence(timeout: 5))
+
+        // Open EPUB 排版 sheet and verify paging parity controls (#46).
+        settingsButton.tap()
+        XCTAssertTrue(app.navigationBars["EPUB 排版"].waitForExistence(timeout: 5))
+        let clickZones = app.buttons["点击区域设置"]
+        for _ in 0..<4 where !clickZones.isHittable {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+                .press(forDuration: 0.02, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55)))
+        }
+        XCTAssertTrue(clickZones.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.switches["翻页动画"].exists || app.staticTexts["翻页动画"].exists)
+        XCTAssertTrue(app.switches["外设翻页"].exists || app.staticTexts["外设翻页"].exists)
+        XCTAssertTrue(app.switches["音量键翻页"].exists || app.staticTexts["音量键翻页"].exists)
+        clickZones.tap()
+        XCTAssertTrue(app.navigationBars["点击区域设置"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["固定：菜单"].waitForExistence(timeout: 5))
+    }
+
     private func attach(_ app: XCUIApplication, name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name
@@ -594,7 +978,8 @@ func openImportFixtureFolder(in app: XCUIApplication) {
             if browse.exists { browse.tap() }
             if !fixtures.waitForExistence(timeout: 2) {
                 let local = app.descendants(matching: .any).matching(NSPredicate(
-                    format: "label CONTAINS %@ OR label CONTAINS %@ OR label == %@", "我的 iPhone", "我的iPhone", "On My iPhone"
+                    format: "label CONTAINS %@ OR label CONTAINS %@ OR label == %@ OR label CONTAINS %@ OR label CONTAINS %@ OR label == %@",
+                    "我的 iPhone", "我的iPhone", "On My iPhone", "我的 iPad", "我的iPad", "On My iPad"
                 )).firstMatch
                 XCTAssertTrue(local.waitForExistence(timeout: 5))
                 local.tap()

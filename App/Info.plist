@@ -2,8 +2,32 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSUbiquitousContainers</key>
+    <dict>
+        <key>iCloud.com.epiboly.legado</key>
+        <dict>
+            <key>NSUbiquitousContainerIsDocumentScopePublic</key><true/>
+            <key>NSUbiquitousContainerName</key><string>Legado</string>
+            <key>NSUbiquitousContainerSupportedFolderLevels</key><string>Any</string>
+        </dict>
+    </dict>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.epiboly.legado.library-backup</string>
+            <key>UTTypeDescription</key><string>小浣熊阅读书库备份</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key><dict>
+                <key>public.filename-extension</key><array><string>legadobackup</string></array>
+            </dict>
+        </dict>
+    </array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh-Hans</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>小浣熊阅读</string>
 	<key>CFBundleDocumentTypes</key>
@@ -18,15 +42,35 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.json</string>
-				<string>public.plain-text</string>
 				<string>public.data</string>
 			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>TXT 电子书</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>public.plain-text</string></array>
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key><string>EPUB 电子书</string>
 			<key>CFBundleTypeRole</key><string>Viewer</string>
 			<key>LSHandlerRank</key><string>Alternate</string>
 			<key>LSItemContentTypes</key><array><string>org.idpf.epub-container</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>CBZ / ZIP 漫画包</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array>
+				<string>public.zip-archive</string>
+				<string>com.macitbetter.cbz-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>小浣熊阅读书库备份</string>
+			<key>CFBundleTypeRole</key><string>Editor</string>
+			<key>LSHandlerRank</key><string>Owner</string>
+			<key>LSItemContentTypes</key><array><string>com.epiboly.legado.library-backup</string></array>
 		</dict>
 	</array>
 	<key>UTImportedTypeDeclarations</key>
@@ -38,6 +82,15 @@
 			<key>UTTypeTagSpecification</key><dict>
 				<key>public.filename-extension</key><array><string>epub</string></array>
 				<key>public.mime-type</key><string>application/epub+zip</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key><string>com.macitbetter.cbz-archive</string>
+			<key>UTTypeDescription</key><string>CBZ 漫画压缩包</string>
+			<key>UTTypeConformsTo</key><array><string>public.zip-archive</string></array>
+			<key>UTTypeTagSpecification</key><dict>
+				<key>public.filename-extension</key><array><string>cbz</string></array>
+				<key>public.mime-type</key><string>application/vnd.comicbook+zip</string>
 			</dict>
 		</dict>
 	</array>
@@ -78,6 +131,12 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描书源和净化规则的导入二维码。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在局域网内启动 MCP 与 Web 服务，方便电脑浏览器传书、调试书源或接入外部 AI 助手。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_legado._tcp</string>
+	</array>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于保存阅读页面中的图片到照片图库。</string>
 	<key>UIApplicationSceneManifest</key>

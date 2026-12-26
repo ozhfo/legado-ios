@@ -94,6 +94,25 @@ private final class JavaScriptDirectRequestMock: JavaScriptRedirectNetworkLoadin
 }
 
 struct JavaScriptRuleEvaluatorTests {
+    @Test func sourceCachePersistsAcrossEvaluationsAndHonorsExpiryAndDeletion() throws {
+        let evaluator = JavaScriptRuleEvaluator()
+        let id = UUID().uuidString
+        func evaluate(_ script: String, sourceName: String = "first") throws -> JSONValue {
+            let source = BookSource(bookSourceUrl: "https://\(id).test/\(sourceName)", bookSourceName: sourceName)
+            return try evaluator.evaluate(script: script, result: .null, executionContext: .init(source: source)).value
+        }
+        defer { _ = try? evaluate("cache.delete('value')") }
+        _ = try evaluate("cache.put('value', 'saved')")
+        #expect(try evaluate("cache.get('value')") == .string("saved"))
+        #expect(try evaluate("cache.get('value')", sourceName: "second") == .null)
+        _ = try evaluate("cache.put('value', 'expired', -1)")
+        #expect(try evaluate("cache.get('value')") == .null)
+        _ = try evaluate("cache.put('value', '', 60)")
+        #expect(try evaluate("cache.get('value')") == .string(""))
+        _ = try evaluate("cache.delete('value')")
+        #expect(try evaluate("cache.get('value') === null") == .bool(true))
+    }
+
     @Test func nestedAJAXIgnoresWebScriptUntilWebViewIsEnabled() throws {
         let evaluator = JavaScriptRuleEvaluator(networkLoader: InactiveWebScriptNetworkMock())
         let result = try evaluator.evaluate(script: "java.ajax(result)", result: .string(
@@ -273,6 +292,23 @@ struct JavaScriptRuleEvaluatorTests {
 
         #expect(value.value.stringValue == "lib:ok")
     }
+    @Test func sharedLibraryHasAnIndependentByteLimit() throws {
+        var source = BookSource(bookSourceUrl: "https://library.example.test", bookSourceName: "Large shared library")
+        source.jsLib = "/*" + String(repeating: "测", count: 25_000) + "*/ function value() { return 'ok'; }"
+        let context = RuleExecutionContext(source: source)
+        let evaluator = JavaScriptRuleEvaluator()
+        let output = try evaluator.evaluate(script: "value()", result: .null, executionContext: context)
+        #expect(output.value.stringValue == "ok")
+
+        #expect(throws: RuleEngineError.self) {
+            try JavaScriptRuleEvaluator(maximumLibraryLength: 64 * 1_024)
+                .evaluate(script: "value()", result: .null, executionContext: context)
+        }
+        #expect(throws: RuleEngineError.self) {
+            try evaluator.evaluate(script: source.jsLib ?? "", result: .null, executionContext: .init())
+        }
+    }
+
     @Test func providesAjaxAndConnectWithLegadoURLOptions() throws {
         var source = BookSource(bookSourceUrl: "https://js-network.example.test", bookSourceName: "JS 网络源")
         source.header = #"{"X-Source":"source"}"#
@@ -503,6 +539,85 @@ struct JavaScriptRuleEvaluatorTests {
 
         #expect(result.values.isEmpty)
         #expect(result.diagnostics.contains { $0.code == "rule.resource_limit" })
+    }
+
+    @Test func handlesCyclicJavaScriptObjectsWithoutStackOverflow() throws {
+        let evaluator = JavaScriptRuleEvaluator()
+        let result = try evaluator.evaluate(
+            script: "var a = { name: 'ok' }; a.self = a; java.put('cyclic', a); a",
+            result: .null,
+            executionContext: .init()
+        )
+        #expect(result.value["name"] == .string("ok"))
+        #expect(result.value["self"] == .null)
+        #expect(result.variables["cyclic"]?.contains("ok") == true)
+    }
+
+    @Test func runsScriptWorkerOnDedicatedLargeStackAndIsolatesReusedVMGlobals() async throws {
+        let onWorker = try await RuleExecutionWorker.run {
+            RuleExecutionWorker.isCurrentWorker
+        }
+        #expect(onWorker)
+
+        let evaluator = JavaScriptRuleEvaluator()
+        let leaked = try await RuleExecutionWorker.runRule {
+            var sawLeak = false
+            for index in 0..<80 {
+                let outcome = try evaluator.evaluate(
+                    script: "var prior = (typeof leakedGlobal !== 'undefined'); leakedGlobal = \(index); prior ? 'LEAKED' : 'CLEAN'",
+                    result: .null,
+                    executionContext: .init()
+                )
+                if outcome.value.stringValue != "CLEAN" { sawLeak = true }
+                RuleExecutionWorker.recycleVirtualMachineIfNeeded()
+            }
+            return sawLeak
+        }
+        #expect(!leaked)
+    }
+
+    @Test func sourceLoginStripsJsWrappersAndDirectGetResolvesRelativeCookie() throws {
+        var prefixSource = BookSource(bookSourceUrl: "https://login-prefix.test", bookSourceName: "前缀登录")
+        prefixSource.loginUrl = "@js:function login() { return 'ok-prefix'; }"
+        let evaluator = JavaScriptRuleEvaluator()
+        let prefixResult = try evaluator.evaluate(
+            script: "source.login()",
+            result: .null,
+            executionContext: .init(source: prefixSource)
+        )
+        #expect(prefixResult.value.stringValue == "ok-prefix")
+
+        var tagSource = BookSource(bookSourceUrl: "https://login-tag.test", bookSourceName: "标签登录")
+        tagSource.loginUrl = "<js>\nfunction login() { return 'ok-tag'; }\n</js>"
+        let tagResult = try evaluator.evaluate(
+            script: "source.login()",
+            result: .null,
+            executionContext: .init(source: tagSource)
+        )
+        #expect(tagResult.value.stringValue == "ok-tag")
+
+        let host = "cookie-rel-\(UUID().uuidString.lowercased()).test"
+        let baseURL = "https://\(host)/book/1"
+        var cookieSource = BookSource(bookSourceUrl: "https://\(host)", bookSourceName: "Cookie源")
+        cookieSource.enabledCookieJar = true
+        LegadoCookieStore.shared.setCookie("sid=rel123", for: "https://\(host)/")
+        defer { LegadoCookieStore.shared.removeCookies(for: "https://\(host)/") }
+        let recording = RecordingJSNetworkMock()
+        let networkEvaluator = JavaScriptRuleEvaluator(networkLoader: recording)
+        let response = try networkEvaluator.evaluate(
+            script: "java.get('/secret').body()",
+            result: .null,
+            executionContext: .init(baseURL: baseURL, source: cookieSource)
+        )
+        #expect(response.value.stringValue == "sid=rel123")
+    }
+}
+
+private final class RecordingJSNetworkMock: JavaScriptNetworkLoading, @unchecked Sendable {
+    func load(_ request: URLRequest) throws -> HTTPResponse {
+        let url = try #require(request.url)
+        let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+        return .init(data: Data(cookie.utf8), statusCode: 200, headers: [:], finalURL: url)
     }
 }
 

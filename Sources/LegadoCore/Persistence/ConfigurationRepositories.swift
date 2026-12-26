@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -88,6 +89,15 @@ public struct HttpTTS: Codable, Hashable, Identifiable, Sendable {
     public var enabledCookieJar: Bool?
     public var loginCheckJs: String?
     public var lastUpdateTime: Int64
+
+    public var isRetiredNextEngine: Bool {
+        if id == 1_768_175_007_437 { return true }
+        let normalizedName = name.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+        let significantScalars = normalizedName.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        let identifier = String(significantScalars)
+        return identifier == "next引擎" || identifier == "next引擎长按切换音色"
+    }
+
     public init(id: Int64 = Int64(Date().timeIntervalSince1970 * 1_000), name: String = "", url: String = "") {
         self.id = id; self.name = name; self.url = url; contentType = nil; concurrentRate = "0"
         loginUrl = nil; loginUi = nil; header = nil; jsLib = nil; enabledCookieJar = false
@@ -96,14 +106,25 @@ public struct HttpTTS: Codable, Hashable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        let now = Int64(Date().timeIntervalSince1970 * 1_000)
-        id = (try? values.decode(Int64.self, forKey: .id))
-            ?? Int64((try? values.decode(String.self, forKey: .id)) ?? "")
-            ?? now
+        if let importedID = try? values.decodeLossyInt64(forKey: .id) {
+            id = importedID
+        } else {
+            // Android exports can omit the ID. A clock-based default collapses
+            // several voices decoded in the same millisecond into one engine.
+            let fields = try [String: JSONValue](from: decoder)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let digest = SHA256.hash(data: try encoder.encode(fields))
+            id = digest.prefix(6).reduce(Int64(0)) { ($0 << 8) | Int64($1) }
+        }
         name = try values.decodeIfPresent(String.self, forKey: .name) ?? ""
         url = try values.decodeIfPresent(String.self, forKey: .url) ?? ""
         contentType = try values.decodeIfPresent(String.self, forKey: .contentType)
-        concurrentRate = try values.decodeIfPresent(String.self, forKey: .concurrentRate)
+        if let rate = try? values.decode(String.self, forKey: .concurrentRate) {
+            concurrentRate = rate
+        } else {
+            concurrentRate = try values.decodeIfPresent(Decimal.self, forKey: .concurrentRate).map { String(describing: $0) }
+        }
         loginUrl = try values.decodeIfPresent(String.self, forKey: .loginUrl)
         if let text = try? values.decodeIfPresent(String.self, forKey: .loginUi) {
             loginUi = text
@@ -112,13 +133,17 @@ public struct HttpTTS: Codable, Hashable, Identifiable, Sendable {
         } else {
             loginUi = nil
         }
-        header = try values.decodeIfPresent(String.self, forKey: .header)
+        if let fields = try? values.decode([String: JSONValue].self, forKey: .header) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            header = String(decoding: try encoder.encode(fields), as: UTF8.self)
+        } else {
+            header = try values.decodeIfPresent(String.self, forKey: .header)
+        }
         jsLib = try values.decodeIfPresent(String.self, forKey: .jsLib)
-        enabledCookieJar = try values.decodeIfPresent(Bool.self, forKey: .enabledCookieJar) ?? false
+        enabledCookieJar = try values.decodeLossyBool(forKey: .enabledCookieJar) ?? false
         loginCheckJs = try values.decodeIfPresent(String.self, forKey: .loginCheckJs)
-        lastUpdateTime = (try? values.decode(Int64.self, forKey: .lastUpdateTime))
-            ?? Int64((try? values.decode(String.self, forKey: .lastUpdateTime)) ?? "")
-            ?? now
+        lastUpdateTime = (try? values.decodeLossyInt64(forKey: .lastUpdateTime)) ?? Int64(Date().timeIntervalSince1970 * 1_000)
     }
 }
 
@@ -219,7 +244,17 @@ public actor SQLiteSearchKeywordRepository: SearchKeywordRepository {
 public actor InMemorySearchKeywordRepository: SearchKeywordRepository {
     private var values: [String: SearchKeyword]
     public init(values: [SearchKeyword] = []) {
-        self.values = Dictionary(uniqueKeysWithValues: values.map { ($0.word, $0) })
+        self.values = values.reduce(into: [String: SearchKeyword](minimumCapacity: values.count)) { table, keyword in
+            if let existing = table[keyword.word] {
+                table[keyword.word] = .init(
+                    word: keyword.word,
+                    usage: max(existing.usage, keyword.usage),
+                    lastUseTime: max(existing.lastUseTime, keyword.lastUseTime)
+                )
+            } else {
+                table[keyword.word] = keyword
+            }
+        }
     }
     public func load(order: SearchKeywordOrder) -> [SearchKeyword] {
         values.values.sorted {
@@ -351,7 +386,7 @@ public actor SQLiteSearchBookRepository: SearchBookRepository {
         key: String?
     ) async throws -> [SearchBook] {
         let sources = try await database.loadBookSources()
-        let sourceMap = Dictionary(uniqueKeysWithValues: sources.map { ($0.bookSourceUrl, $0) })
+        let sourceMap = indexSourcesByURL(sources)
         let books = try await database.loadSearchBooks()
         return books.compactMap { book in
             guard book.name == name,
@@ -369,7 +404,7 @@ public actor SQLiteSearchBookRepository: SearchBookRepository {
 
     public func enabledWithCover(name: String, author: String) async throws -> [SearchBook] {
         let sources = try await database.loadBookSources()
-        let sourceMap = Dictionary(uniqueKeysWithValues: sources.map { ($0.bookSourceUrl, $0) })
+        let sourceMap = indexSourcesByURL(sources)
         let books = try await database.loadSearchBooks()
         return books.compactMap { book in
             guard book.name == name, book.author == author,
@@ -379,6 +414,13 @@ public actor SQLiteSearchBookRepository: SearchBookRepository {
             value.originOrder = source.customOrder
             return value
         }.sorted { $0.originOrder < $1.originOrder }
+    }
+
+    private func indexSourcesByURL(_ sources: [BookSource]) -> [String: BookSource] {
+        sources.reduce(into: [String: BookSource](minimumCapacity: sources.count)) { table, source in
+            if let existing = table[source.bookSourceUrl], existing.enabled, !source.enabled { return }
+            table[source.bookSourceUrl] = source
+        }
     }
 
     public func put(_ books: [SearchBook]) async throws { try await database.putSearchBooks(books) }
@@ -402,7 +444,7 @@ public actor SQLiteLegadoCookieRepository: LegadoCookieRepository {
 
 public enum SearchKeywordRepositoryFactory {
     public static func live(defaults: UserDefaults = .standard) -> any SearchKeywordRepository {
-        guard let database = try? LegadoDatabase(url: LegadoDatabase.defaultURL()) else {
+        guard let database = try? LegadoDatabase.shared() else {
             return InMemorySearchKeywordRepository()
         }
         return SQLiteSearchKeywordRepository(
@@ -414,7 +456,7 @@ public enum SearchKeywordRepositoryFactory {
 
 public enum SearchBookRepositoryFactory {
     public static func live() -> any SearchBookRepository {
-        guard let database = try? LegadoDatabase(url: LegadoDatabase.defaultURL()) else {
+        guard let database = try? LegadoDatabase.shared() else {
             return InMemorySearchBookRepository()
         }
         return SQLiteSearchBookRepository(database: database)
@@ -482,6 +524,18 @@ public final class PersistentRuntimeCache: @unchecked Sendable {
         sqlite3_step(statement)
     }
 
+    func remove(_ key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { return }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "DELETE FROM caches WHERE `key` = ?", -1, &statement, nil) == SQLITE_OK,
+              let statement else { return }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, key, -1, Self.transient)
+        sqlite3_step(statement)
+    }
+
     public func cookie(for key: String) -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -531,7 +585,10 @@ public final class PersistentRuntimeCache: @unchecked Sendable {
 public actor InMemorySearchBookRepository: SearchBookRepository {
     private var values: [String: SearchBook] = [:]
     public init(values: [SearchBook] = []) {
-        self.values = Dictionary(uniqueKeysWithValues: values.map { ($0.bookURL, $0) })
+        self.values = values.reduce(into: [String: SearchBook](minimumCapacity: values.count)) { table, book in
+            if let existing = table[book.bookURL], existing.time > book.time { return }
+            table[book.bookURL] = book
+        }
     }
     public func get(bookURL: String) -> SearchBook? { values[bookURL] }
     public func cachedMatches(keyword: String) async throws -> [SearchBook] {

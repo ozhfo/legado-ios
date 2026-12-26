@@ -11,7 +11,7 @@ public enum LocalBookError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .unsupportedFormat: "当前支持 TXT 和 EPUB 本地书"
+        case .unsupportedFormat: "当前支持 TXT、EPUB 和 CBZ / ZIP 漫画包"
         case .oversized: "本地书超过当前配置允许的大小"
         case .unreadableEncoding: "无法识别 TXT 编码"
         case .missingFile: "本地书文件已丢失"
@@ -95,6 +95,28 @@ private struct TxtHeadingMatch {
 }
 
 public struct LocalBookService: Sendable {
+    private static let leadingWhitespaceRegex = try? NSRegularExpression(pattern: #"^[\n\s]+"#)
+
+    public struct TextBookSession: Sendable {
+        let data: Data
+        let encoding: String.Encoding
+
+        public func loadContent(chapter: BookChapter) throws -> ChapterContentReport {
+            let start = max(Int(chapter.start ?? 0), 0)
+            let end = min(Int(chapter.end ?? Int64(data.count)), data.count)
+            guard start <= end else {
+                return .init(title: chapter.title, diagnostics: [
+                    .init(severity: .error, code: "local.range", message: "本地章节范围无效", rule: chapter.url)
+                ])
+            }
+            guard let decodedContent = String(data: data.subdata(in: start..<end), encoding: encoding) else {
+                throw LocalBookError.unreadableEncoding
+            }
+            let content = LocalBookService.normalizeLeadingWhitespace(decodedContent)
+            return .init(title: chapter.title, content: content, pagesVisited: 1)
+        }
+    }
+
     public var maximumFileSize: Int64
     public var tocRules: [TxtTocRule]
     private var usesFallbackTocRule = true
@@ -116,21 +138,82 @@ public struct LocalBookService: Sendable {
         return configured
     }
 
+    public static let supportedExtensions: Set<String> = ["txt", "epub", "cbz", "zip"]
+    public static let comicArchiveExtensions: Set<String> = ["cbz", "zip"]
+
     public static func supports(_ url: URL) -> Bool {
-        url.isFileURL && ["txt", "epub"].contains(url.pathExtension.lowercased())
+        url.isFileURL && supportedExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    public static func isComicArchive(_ url: URL) -> Bool {
+        url.isFileURL && comicArchiveExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// Resolves a persisted local book URL against the current sandbox container.
+    /// After sideload resigning or backup restore, iOS may assign a new container
+    /// UUID; falling back to `Application Support/Legado/LocalBooks/<filename>`
+    /// transparently recovers the file without breaking saved bookmarks or progress.
+    public static func resolveLocalFileURL(for bookURL: String, supportDirectory: URL? = nil) -> URL? {
+        guard let parsed = URL(string: bookURL), parsed.isFileURL else { return nil }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: parsed.path) {
+            return parsed
+        }
+        let filename = parsed.lastPathComponent
+        guard !filename.isEmpty, filename != "/" else { return nil }
+        let base = supportDirectory
+            ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("Legado", isDirectory: true)
+        guard let base else { return nil }
+        let recovered = base.appendingPathComponent("LocalBooks", isDirectory: true).appendingPathComponent(filename)
+        return fm.fileExists(atPath: recovered.path) ? recovered : nil
+    }
+
+    /// Matches a local book entry to a file inside the managed `LocalBooks`
+    /// directory, including entries whose persisted `bookUrl` still references
+    /// a previous sandbox container UUID after resigning or device restore.
+    public static func matchesManagedLocalFile(
+        bookURL: String,
+        fileURL: URL,
+        managedDirectory: URL
+    ) -> Bool {
+        if bookURL == fileURL.absoluteString { return true }
+        guard let parsed = URL(string: bookURL), parsed.isFileURL else { return false }
+        let target = fileURL.standardizedFileURL.resolvingSymlinksInPath()
+        if parsed.standardizedFileURL.resolvingSymlinksInPath() == target { return true }
+        let managed = managedDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        guard target.deletingLastPathComponent() == managed,
+              !FileManager.default.fileExists(atPath: parsed.path),
+              parsed.deletingLastPathComponent().lastPathComponent == managed.lastPathComponent else {
+            return false
+        }
+        return parsed.lastPathComponent == target.lastPathComponent
     }
 
     public func loadCover(at url: URL) throws -> Data? {
-        guard url.isFileURL, url.pathExtension.lowercased() == "epub" else { return nil }
-        try validateFile(url)
-        return try EPUBBook(url: url).coverThumbnail()
+        guard url.isFileURL else { return nil }
+        let ext = url.pathExtension.lowercased()
+        if ext == "epub" {
+            try validateFile(url)
+            return try EPUBBook(url: url).coverThumbnail()
+        }
+        if Self.comicArchiveExtensions.contains(ext) {
+            try validateFile(url)
+            return try ComicArchiveBook(url: url).coverThumbnail()
+        }
+        return nil
     }
 
     public func openFile(at url: URL) throws -> LocalBookImportReport {
         guard Self.supports(url) else { throw LocalBookError.unsupportedFormat }
-        if url.pathExtension.lowercased() == "epub" {
+        let ext = url.pathExtension.lowercased()
+        if ext == "epub" {
             try validateFile(url)
             return try EPUBBook(url: url).report(url: url, originalName: url.lastPathComponent)
+        }
+        if Self.comicArchiveExtensions.contains(ext) {
+            try validateFile(url)
+            return try ComicArchiveBook(url: url).report(url: url, originalName: url.lastPathComponent)
         }
         return try openTextFile(at: url)
     }
@@ -139,11 +222,15 @@ public struct LocalBookService: Sendable {
         guard Self.supports(source) else { throw LocalBookError.unsupportedFormat }
         try validateFile(source)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let destination = directory.appendingPathComponent(UUID().uuidString + "." + source.pathExtension.lowercased())
+        let ext = source.pathExtension.lowercased()
+        let destination = directory.appendingPathComponent(UUID().uuidString + "." + ext)
         try FileManager.default.copyItem(at: source, to: destination)
         do {
-            if source.pathExtension.lowercased() == "epub" {
+            if ext == "epub" {
                 return try EPUBBook(url: destination).report(url: destination, originalName: source.lastPathComponent)
+            }
+            if Self.comicArchiveExtensions.contains(ext) {
+                return try ComicArchiveBook(url: destination).report(url: destination, originalName: source.lastPathComponent)
             }
             return try textFileReport(data: Data(contentsOf: destination, options: .mappedIfSafe), sourceURL: source, destination: destination)
         } catch {
@@ -153,9 +240,15 @@ public struct LocalBookService: Sendable {
     }
 
     public func loadIllustrations(book: Book, chapter: BookChapter) throws -> [EPUBIllustration] {
-        guard let url = URL(string: book.bookUrl), url.isFileURL, url.pathExtension.lowercased() == "epub" else { return [] }
+        guard let url = Self.resolveLocalFileURL(for: book.bookUrl), url.pathExtension.lowercased() == "epub" else { return [] }
         try validateFile(url)
         return try EPUBBook(url: url).illustrations(chapter: chapter)
+    }
+
+    public func epubNavigation(book: Book) throws -> [EPUBNavigationEntry] {
+        guard let url = Self.resolveLocalFileURL(for: book.bookUrl), url.pathExtension.lowercased() == "epub" else { return [] }
+        try validateFile(url)
+        return try EPUBBook(url: url).navigationEntries()
     }
 
     private func validateFile(_ url: URL) throws {
@@ -231,14 +324,20 @@ public struct LocalBookService: Sendable {
     }
 
     public func loadChapters(book: Book) throws -> ChapterListReport {
-        if let url = URL(string: book.bookUrl), url.isFileURL, url.pathExtension.lowercased() == "epub" {
-            try validateFile(url)
-            return try .init(chapters: EPUBBook(url: url).chapters(book: book))
+        if let url = Self.resolveLocalFileURL(for: book.bookUrl) {
+            let ext = url.pathExtension.lowercased()
+            if ext == "epub" {
+                try validateFile(url)
+                return try .init(chapters: EPUBBook(url: url).chapters(book: book))
+            }
+            if Self.comicArchiveExtensions.contains(ext) {
+                try validateFile(url)
+                return try .init(chapters: ComicArchiveBook(url: url).chapters(book: book))
+            }
         }
         let decoded = try read(book)
         let selectionVolumeState = TxtVolumeState()
-        let probeText = textProbe(decoded.data, encoding: decoded.encoding)
-        let selectedRule = rule(storedIn: book.tocUrl) ?? TxtTocRuleSelector.select(content: probeText, rules: effectiveTocRules()) {
+        let selectedRule = rule(storedIn: book.tocUrl) ?? TxtTocRuleSelector.select(content: textProbe(decoded.data, encoding: decoded.encoding), rules: effectiveTocRules()) {
             rule, title, index, previous, length in
             transformedTitle(title, script: rule.replacement, index: index, previousTitle: previous, previousLength: length, book: book, volumeState: selectionVolumeState)
         }
@@ -262,7 +361,8 @@ public struct LocalBookService: Sendable {
         book: Book, rule: TxtTocRule?, splitLongChapter: Bool,
         previousChapters: [BookChapter]
     ) throws -> LocalBookImportReport {
-        guard let url = URL(string: book.bookUrl), url.isFileURL,
+        guard let url = Self.resolveLocalFileURL(for: book.bookUrl) ?? URL(string: book.bookUrl),
+              url.isFileURL,
               url.pathExtension.lowercased() == "txt" else { throw LocalBookError.unsupportedFormat }
         try Task.checkCancellation()
         if let rule, !rule.rule.isEmpty { _ = try NSRegularExpression(pattern: rule.rule, options: .anchorsMatchLines) }
@@ -335,17 +435,39 @@ public struct LocalBookService: Sendable {
     }
 
     private func leadingWhitespaceLength(_ text: String) -> Int {
-        guard let range = text.range(of: #"^[\n\s]+"#, options: .regularExpression) else { return 0 }
-        return text[range].utf16.count
+        guard let regex = Self.leadingWhitespaceRegex else { return 0 }
+        let source = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: source.length)),
+              match.range.location == 0 else { return 0 }
+        return match.range.length
+    }
+
+    private static func normalizeLeadingWhitespace(_ text: String) -> String {
+        guard let regex = leadingWhitespaceRegex else { return text }
+        let source = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: source.length)),
+              match.range.location == 0, match.range.length > 0 else { return text }
+        return "　　" + source.substring(from: match.range.length)
+    }
+
+    public func openTextSession(for book: Book) throws -> TextBookSession {
+        let decoded = try read(book)
+        return TextBookSession(data: decoded.data, encoding: decoded.encoding)
     }
 
     public func loadContent(book: Book, chapter: BookChapter) throws -> ChapterContentReport {
-        if let url = URL(string: book.bookUrl), url.isFileURL, url.pathExtension.lowercased() == "epub" {
-            try validateFile(url)
-            return try EPUBBook(url: url).content(chapter: chapter)
+        if let url = Self.resolveLocalFileURL(for: book.bookUrl) {
+            let ext = url.pathExtension.lowercased()
+            if ext == "epub" {
+                try validateFile(url)
+                return try EPUBBook(url: url).content(chapter: chapter)
+            }
+            if Self.comicArchiveExtensions.contains(ext) {
+                try validateFile(url)
+                return try ComicArchiveBook(url: url).content(book: book, chapter: chapter)
+            }
         }
-        guard let url = URL(string: book.bookUrl), url.isFileURL,
-              FileManager.default.fileExists(atPath: url.path) else { throw LocalBookError.missingFile }
+        guard let url = Self.resolveLocalFileURL(for: book.bookUrl) else { throw LocalBookError.missingFile }
         try validateFile(url)
         let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let start = max(Int(chapter.start ?? 0), 0)
@@ -372,13 +494,12 @@ public struct LocalBookService: Sendable {
             encoding = try decode(probe, allowTruncatedTail: fileSize > probe.count).encoding
         }
         guard let decodedContent = String(data: contentData, encoding: encoding) else { throw LocalBookError.unreadableEncoding }
-        let content = decodedContent.replacingOccurrences(of: #"^[\n\s]+"#, with: "　　", options: .regularExpression)
+        let content = Self.normalizeLeadingWhitespace(decodedContent)
         return .init(title: chapter.title, content: content, pagesVisited: 1)
     }
 
     private func read(_ book: Book) throws -> (charset: String, encoding: String.Encoding, bomLength: Int, data: Data) {
-        guard let url = URL(string: book.bookUrl), url.isFileURL,
-              FileManager.default.fileExists(atPath: url.path) else { throw LocalBookError.missingFile }
+        guard let url = Self.resolveLocalFileURL(for: book.bookUrl) else { throw LocalBookError.missingFile }
         try validateFile(url)
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         guard !data.isEmpty else { throw LocalBookError.emptyFile }
@@ -682,17 +803,14 @@ public struct LocalBookService: Sendable {
            bomLength <= data.count,
            let text = String(data: data.subdata(in: bomLength..<data.count), encoding: encoding) {
             let source = text as NSString
-            let offsets = try byteOffsetMap(text, encoding: encoding, initialOffset: bomLength)
-            var previousEnd = 0
-            return try expression.matches(in: text, range: NSRange(location: 0, length: source.length)).map { match in
-                try Task.checkCancellation()
-                let titleRange = usesFirstCapture && match.numberOfRanges > 1 ? match.range(at: 1) : match.range
-                let title = titleRange.location == NSNotFound ? "" : source.substring(with: titleRange)
-                let start = min(match.range.location, offsets.count - 1)
-                let end = min(NSMaxRange(match.range), offsets.count - 1)
-                defer { previousEnd = NSMaxRange(match.range) }
-                return .init(title: title, start: offsets[start], end: offsets[end], previousLength: match.range.location - previousEnd)
-            }
+            let matches = expression.matches(in: text, range: NSRange(location: 0, length: source.length))
+            return try buildHeadingMatches(
+                in: source,
+                matches: matches,
+                encoding: encoding,
+                initialOffset: bomLength,
+                usesFirstCapture: usesFirstCapture
+            )
         }
         let blockSize = 512_000
         var position = bomLength
@@ -714,21 +832,15 @@ public struct LocalBookService: Sendable {
                 continue
             }
             let source = block as NSString
-            let offsets = try byteOffsetMap(block, encoding: encoding, initialOffset: position)
-            var previousEnd = 0
-            for match in expression.matches(in: block, range: NSRange(location: 0, length: source.length)) {
-                try Task.checkCancellation()
-                let titleRange = usesFirstCapture && match.numberOfRanges > 1 ? match.range(at: 1) : match.range
-                let title = titleRange.location == NSNotFound ? "" : source.substring(with: titleRange)
-                let startIndex = min(match.range.location, offsets.count - 1)
-                let endIndex = min(NSMaxRange(match.range), offsets.count - 1)
-                output.append(.init(
-                    title: title,
-                    start: offsets[startIndex],
-                    end: offsets[endIndex],
-                    previousLength: max(match.range.location - previousEnd, 0)
+            let matches = expression.matches(in: block, range: NSRange(location: 0, length: source.length))
+            if !matches.isEmpty {
+                output.append(contentsOf: try buildHeadingMatches(
+                    in: source,
+                    matches: matches,
+                    encoding: encoding,
+                    initialOffset: position,
+                    usesFirstCapture: usesFirstCapture
                 ))
-                previousEnd = NSMaxRange(match.range)
             }
             position = end
         }
@@ -867,7 +979,7 @@ public struct LocalBookService: Sendable {
         script: String?,
         index: Int,
         previousTitle: String? = nil,
-        previousLength: Int = -1,
+        previousLength: @autoclosure () -> Int = -1,
         book: Book,
         volumeState: TxtVolumeState = .init(),
         onVolume: ((String) -> Void)? = nil
@@ -885,7 +997,7 @@ public struct LocalBookService: Sendable {
             .flatMap { String(data: $0, encoding: .utf8) }
             .map { String($0.dropFirst().dropLast()) } ?? "\"\""
         let wrapped = """
-        var index = \(index + 1); var prevTitle = \(previous); var prevLength = \(previousLength);
+        var index = \(index + 1); var prevTitle = \(previous); var prevLength = \(previousLength());
         var lastVolumeTitle = \(volumeLiteral);
         \(script)
         """
@@ -971,25 +1083,111 @@ public struct LocalBookService: Sendable {
         return nil
     }
 
-    private func byteOffsetMap(_ content: String, encoding: String.Encoding, initialOffset: Int) throws -> [Int64] {
-        var offsets = [Int64](repeating: Int64(initialOffset), count: content.utf16.count + 1)
-        var utf16Index = 0
-        var byteOffset = initialOffset
-        for scalar in content.unicodeScalars {
-            if utf16Index.isMultiple(of: 1_024) { try Task.checkCancellation() }
-            let scalarText = String(scalar)
-            let unitCount = scalarText.utf16.count
-            let byteCount = isUTF16(encoding)
-                ? unitCount * 2
-                : (scalarText.data(using: encoding, allowLossyConversion: true)?.count ?? 0)
-            if unitCount > 1 {
-                for step in 1..<unitCount { offsets[utf16Index + step] = Int64(byteOffset) }
+    private func buildHeadingMatches(
+        in source: NSString,
+        matches: [NSTextCheckingResult],
+        encoding: String.Encoding,
+        initialOffset: Int,
+        usesFirstCapture: Bool
+    ) throws -> [TxtHeadingMatch] {
+        guard !matches.isEmpty else { return [] }
+        let totalUTF16 = source.length
+        let cfString = source as CFString
+        let cfEncoding = CFStringConvertNSStringEncodingToEncoding(encoding.rawValue)
+        let utf16 = isUTF16(encoding)
+        var cursorUTF16 = 0
+        var cursorByteOffset = Int64(initialOffset)
+        var previousEnd = 0
+        var output: [TxtHeadingMatch] = []
+        output.reserveCapacity(matches.count)
+
+        func advance(to targetUTF16: Int) throws -> Int64 {
+            let clamped = min(max(targetUTF16, 0), totalUTF16)
+            if utf16 {
+                return Int64(initialOffset) + Int64(clamped) * 2
             }
-            utf16Index += unitCount
-            byteOffset += byteCount
-            offsets[utf16Index] = Int64(byteOffset)
+            if clamped == cursorUTF16 { return cursorByteOffset }
+            let delta = clamped - cursorUTF16
+            if delta > 0 {
+                cursorByteOffset += try byteLength(
+                    of: cfString,
+                    range: CFRange(location: cursorUTF16, length: delta),
+                    encoding: encoding,
+                    cfEncoding: cfEncoding
+                )
+                cursorUTF16 = clamped
+                return cursorByteOffset
+            }
+            cursorByteOffset = Int64(initialOffset) + (try byteLength(
+                of: cfString,
+                range: CFRange(location: 0, length: clamped),
+                encoding: encoding,
+                cfEncoding: cfEncoding
+            ))
+            cursorUTF16 = clamped
+            return cursorByteOffset
         }
-        return offsets
+
+        for match in matches {
+            try Task.checkCancellation()
+            let titleRange = usesFirstCapture && match.numberOfRanges > 1 ? match.range(at: 1) : match.range
+            let title = titleRange.location == NSNotFound ? "" : source.substring(with: titleRange)
+            let start = try advance(to: match.range.location)
+            let end = try advance(to: NSMaxRange(match.range))
+            output.append(.init(
+                title: title,
+                start: start,
+                end: end,
+                previousLength: max(match.range.location - previousEnd, 0)
+            ))
+            previousEnd = NSMaxRange(match.range)
+        }
+        return output
+    }
+
+    private func byteLength(
+        of cfString: CFString,
+        range: CFRange,
+        encoding: String.Encoding,
+        cfEncoding: CFStringEncoding
+    ) throws -> Int64 {
+        guard range.length > 0 else { return 0 }
+        if cfEncoding != kCFStringEncodingInvalidId {
+            var totalBytes: Int64 = 0
+            var location = range.location
+            let end = range.location + range.length
+            let chunkSize = 65_536
+            while location < end {
+                try Task.checkCancellation()
+                var length = min(chunkSize, end - location)
+                if location + length < end {
+                    let lastUnit = CFStringGetCharacterAtIndex(cfString, location + length - 1)
+                    if (0xD800...0xDBFF).contains(lastUnit) {
+                        length += 1
+                    }
+                }
+                var usedBufLen: CFIndex = 0
+                let converted = CFStringGetBytes(
+                    cfString,
+                    CFRange(location: location, length: length),
+                    cfEncoding,
+                    UInt8(ascii: "?"),
+                    false,
+                    nil,
+                    0,
+                    &usedBufLen
+                )
+                if converted > 0 {
+                    totalBytes += Int64(usedBufLen)
+                    location += converted
+                } else {
+                    location += 1
+                }
+            }
+            return totalBytes
+        }
+        let substring = CFStringCreateWithSubstring(nil, cfString, range) as String
+        return Int64(substring.data(using: encoding, allowLossyConversion: true)?.count ?? 0)
     }
 
     private func textProbe(_ data: Data, encoding: String.Encoding) -> String {

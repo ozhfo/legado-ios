@@ -26,17 +26,28 @@ final class BookshelfReadViewModel: ObservableObject {
         defer { isLoading = false }
         if book.origin == "local" {
             do {
-                let report = try await Task.detached { [localService] in
+                let parsing = Task.detached { [localService] in
                     try localService.loadChapters(book: book)
-                }.value
+                }
+                let report = try await withTaskCancellationHandler { try await parsing.value } onCancel: { parsing.cancel() }
+                guard !Task.isCancelled else { return }
                 chapters = report.chapters
-                resolvedBook = book
+                var resolved = book
+                if !report.chapters.isEmpty, resolved.totalChapterNum == 0 {
+                    resolved.totalChapterNum = report.chapters.count
+                    if resolved.latestChapterTitle?.isEmpty != false {
+                        resolved.latestChapterTitle = report.chapters.last?.title
+                    }
+                }
+                resolvedBook = resolved
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
             return
         }
         let stored = await updateCoordinator.storedChapters(bookURL: book.bookUrl)
+        guard !Task.isCancelled else { return }
         if let restored = Self.restoredBook(book, chapters: stored) {
             chapters = stored
             resolvedBook = restored
@@ -47,6 +58,7 @@ final class BookshelfReadViewModel: ObservableObject {
             return
         }
         let report = await updateCoordinator.refresh(book: book, source: source, persistDirectory: commitUpdate == nil)
+        guard !Task.isCancelled else { return }
         if report.refreshed, Self.matchesReadingProgress(report.book, chapters: report.chapters) {
             if let commitUpdate, !(await commitUpdate(report)) {
                 errorMessage = "更新后的书籍保存失败，已保留原书籍和阅读位置。"
@@ -60,7 +72,15 @@ final class BookshelfReadViewModel: ObservableObject {
     }
 
     static func restoredBook(_ book: Book, chapters: [BookChapter]) -> Book? {
-        if matchesReadingProgress(book, chapters: chapters) { return book }
+        if matchesReadingProgress(book, chapters: chapters) {
+            guard !chapters.isEmpty, book.totalChapterNum == 0 else { return book }
+            var restored = book
+            restored.totalChapterNum = chapters.count
+            if restored.latestChapterTitle?.isEmpty != false {
+                restored.latestChapterTitle = chapters.last?.title
+            }
+            return restored
+        }
         guard let title = book.durChapterTitle, !title.isEmpty else { return nil }
         let matches = chapters.indices.filter { !chapters[$0].isVolume && chapters[$0].title == title }
         guard matches.count == 1, let index = matches.first else { return nil }

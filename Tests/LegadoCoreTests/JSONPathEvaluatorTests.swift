@@ -45,4 +45,25 @@ struct JSONPathEvaluatorTests {
         #expect(try evaluator.evaluate(path: "$.store.books[?(@.title =~ /a|b/i)].title", in: fixture).map(\.stringValue) == ["A", "B"])
         #expect(try evaluator.evaluate(path: "$.store.books[?(@.title != $.title && (@.price == 10 || @.price == 30))].title", in: fixture).map(\.stringValue) == ["A", "C"])
     }
+
+    @Test func rejectsTrailingRecursiveDescentWithoutCrashing() throws {
+        for invalid in ["$..", "$.store.."] {
+            #expect(throws: RuleEngineError.self) {
+                _ = try evaluator.evaluate(path: invalid, in: fixture)
+            }
+        }
+    }
+
+    @Test func supportsQuotedKeysContainingColonsAndEmptySliceStep() throws {
+        let doc = try JSONValue.decode(data: Data(#"""
+        {
+          "dc:creator": "鲁迅",
+          "http://a:80": "endpoint",
+          "items": ["a", "b", "c", "d"]
+        }
+        """#.utf8))
+        #expect(try evaluator.evaluate(path: "$['dc:creator']", in: doc).map(\.stringValue) == ["鲁迅"])
+        #expect(try evaluator.evaluate(path: #"$["http://a:80"]"#, in: doc).map(\.stringValue) == ["endpoint"])
+        #expect(try evaluator.evaluate(path: "$.items[0:2:]", in: doc).map(\.stringValue) == ["a", "b"])
+    }
 }

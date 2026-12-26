@@ -27,6 +27,7 @@ final class SearchViewModel: ObservableObject {
     private var currentKeyword = ""
     private var pagedSources: [BookSource] = []
     private var currentPrecision = false
+    private var currentSortOrder: SearchResultSortOrder = .relevance
     private var page = 1
     private var activePage = 1
     private var searchGeneration = 0
@@ -50,7 +51,7 @@ final class SearchViewModel: ObservableObject {
 
     deinit { searchTask?.cancel() }
 
-    func search(keyword: String, sources: [BookSource], precision: Bool = false) {
+    func search(keyword: String, sources: [BookSource], precision: Bool = false, sortOrder: SearchResultSortOrder = .relevance) {
         let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { cancel(reset: true); return }
         searchTask?.cancel()
@@ -58,6 +59,7 @@ final class SearchViewModel: ObservableObject {
         currentKeyword = keyword
         submittedKeyword = keyword
         currentPrecision = precision
+        currentSortOrder = sortOrder
         page = 1
         activePage = 1
         pendingSources = eligible(sources)
@@ -122,7 +124,7 @@ final class SearchViewModel: ObservableObject {
             for await outcome in service.searchOutcomes(keyword: keyword, page: requestedPage, sources: sources, preferredSourceIDs: preferred) {
                 guard !Task.isCancelled, generation == searchGeneration else { return }
                 pendingSourceIDs.remove(outcome.sourceID)
-                completedCount += 1
+                if requestedPage == 1 { completedCount += 1 }
                 collectedDiagnostics += namedDiagnostics(outcome)
                 for book in outcome.books {
                     let identity = BookSearchService.mergeIdentity(for: book)
@@ -140,14 +142,37 @@ final class SearchViewModel: ObservableObject {
             guard !Task.isCancelled, generation == searchGeneration else { return }
             publishResults()
             page = requestedPage
-            hasMore = requestedPage == 1 ? !books.isEmpty && !pagedSources.isEmpty : foundMoreOnActivePage
             isLoadingMore = false
-            state = books.isEmpty ? .empty : .finished
+            publishFinishedState()
         }
     }
 
+    func updateSortOrder(_ sortOrder: SearchResultSortOrder) {
+        guard currentSortOrder != sortOrder else { return }
+        currentSortOrder = sortOrder
+        guard !currentKeyword.isEmpty else { return }
+        publishResults()
+    }
+
+    func updatePrecision(_ precision: Bool) {
+        guard currentPrecision != precision else { return }
+        currentPrecision = precision
+        guard !currentKeyword.isEmpty else { return }
+        publishResults()
+        if state == .finished || state == .empty {
+            publishFinishedState()
+        }
+    }
+
+    private func publishFinishedState() {
+        if !isPaused && !isLoadingMore {
+            hasMore = page == 1 ? !books.isEmpty && !pagedSources.isEmpty : foundMoreOnActivePage
+        }
+        state = books.isEmpty ? .empty : .finished
+    }
+
     private func publishResults() {
-        let values = accumulator.results(keyword: currentKeyword)
+        let values = accumulator.results(keyword: currentKeyword, sortOrder: currentSortOrder)
         let visible = currentPrecision ? values.filter {
             $0.name.localizedCaseInsensitiveContains(currentKeyword)
                 || $0.author.localizedCaseInsensitiveContains(currentKeyword)
@@ -177,6 +202,9 @@ final class SearchViewModel: ObservableObject {
         searchGeneration &+= 1
         isLoadingMore = false
         if reset {
+            currentKeyword = ""
+            completedCount = 0
+            pagedSources = []
             accumulator = .init()
             cachedIdentities = []
             liveIdentities = []

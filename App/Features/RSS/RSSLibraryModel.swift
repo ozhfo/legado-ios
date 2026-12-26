@@ -33,6 +33,8 @@ final class RSSLibraryModel: ObservableObject {
     private var articleRequestID = UUID()
     private var loadingMoreRequestID: UUID?
     private var activeOperations = 0
+    private var activeWriteCount = 0
+    private var writeWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(database: LegadoDatabase, service: RSSService = .init()) {
         databaseResult = .success(database)
@@ -47,8 +49,28 @@ final class RSSLibraryModel: ObservableObject {
     }
 
     static func live(databaseURL: URL = LegadoDatabase.defaultURL()) -> RSSLibraryModel {
-        do { return .init(database: try LegadoDatabase(url: databaseURL)) }
+        do { return .init(database: try LegadoDatabase.shared(url: databaseURL)) }
         catch { return .init(databaseError: error) }
+    }
+
+    func waitForLibraryWrites() async {
+        guard activeWriteCount > 0 else { return }
+        await withCheckedContinuation { continuation in
+            writeWaiters.append(continuation)
+        }
+    }
+
+    private func trackWrite<T>(_ operation: () async throws -> T) async rethrows -> T {
+        activeWriteCount += 1
+        defer {
+            activeWriteCount -= 1
+            if activeWriteCount == 0 {
+                let waiters = writeWaiters
+                writeWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+        }
+        return try await operation()
     }
 
     func load() async {
@@ -62,63 +84,71 @@ final class RSSLibraryModel: ObservableObject {
 
     func importFiles(_ urls: [URL]) async {
         await perform {
-            var merged = self.sources
+            var incoming: [RssSource] = []
             for url in urls {
-                let granted = url.startAccessingSecurityScopedResource()
-                defer { if granted { url.stopAccessingSecurityScopedResource() } }
-                let payload = try self.importer.decode(Data(contentsOf: url))
-                merged = try self.importer.merge(payload.sources, into: merged)
-                for remote in payload.subscriptionURLs { merged = try await self.importRemote(remote, existing: merged) }
+                let data = try await Task.detached(priority: .userInitiated) {
+                    try Self.readCoordinatedFile(at: url)
+                }.value
+                let payload = try self.importer.decode(data)
+                incoming += payload.sources
+                for remote in payload.subscriptionURLs { incoming += try await self.importRemote(remote) }
             }
-            try await self.sourceRepository.save(merged)
+            try await self.database.importRssSources(incoming)
             self.sources = try await self.sourceRepository.all()
         }
     }
 
-    func importText(_ text: String) async {
-        await perform {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            var merged: [RssSource]
-            if let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-                merged = try await self.importRemote(trimmed, existing: self.sources)
-            } else {
-                let payload = try self.importer.decode(Data(trimmed.utf8))
-                merged = try self.importer.merge(payload.sources, into: self.sources)
-                for remote in payload.subscriptionURLs { merged = try await self.importRemote(remote, existing: merged) }
-            }
-            try await self.sourceRepository.save(merged)
+    private nonisolated static func readCoordinatedFile(at url: URL) throws -> Data {
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        if url.hasDirectoryPath || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            throw BookSourceImportError.invalidDocument("所选项目是文件夹，请选择 RSS 源 JSON 文件。")
+        }
+        var coordinationError: NSError?
+        var readResult: Result<Data, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readableURL in
+            readResult = Result { try Data(contentsOf: readableURL) }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let readResult else { throw CocoaError(.fileReadUnknown) }
+        return try readResult.get()
+    }
+
+    @discardableResult
+    func importText(_ text: String, reportError: Bool = true) async -> String? {
+        await perform(reportError: reportError) {
+            let input = try RuleImportInput.parse(text, kind: "rssSource")
+            let payload = try self.importer.decode(await input.documentData())
+            var incoming = payload.sources
+            for remote in payload.subscriptionURLs { incoming += try await self.importRemote(remote) }
+            try await self.database.importRssSources(incoming)
             self.sources = try await self.sourceRepository.all()
         }
     }
 
     func applySilentSubscription(_ data: Data) async throws {
         let incoming = try importer.decode(data).sources
-        var updated = sources
-        for var source in incoming {
-            if let index = updated.firstIndex(where: { $0.sourceUrl == source.sourceUrl }) {
-                guard updated[index].lastUpdateTime < source.lastUpdateTime else { continue }
-                source.sourceGroup = updated[index].sourceGroup
-                updated[index] = source
-            } else { updated.append(source) }
+        try await trackWrite {
+            try await database.importRssSources(incoming, onlyNewer: true)
+            sources = try await sourceRepository.all()
         }
-        try await sourceRepository.save(updated)
-        sources = try await sourceRepository.all()
     }
 
     func setEnabled(_ enabled: Bool, source: RssSource) async {
-        do { try await sourceRepository.setEnabled(enabled, sourceURL: source.sourceUrl); sources = try await sourceRepository.all() }
+        do { try await trackWrite { try await sourceRepository.setEnabled(enabled, sourceURL: source.sourceUrl); sources = try await sourceRepository.all() } }
         catch { errorMessage = error.localizedDescription }
     }
     func remove(_ source: RssSource) async {
-        do { try await sourceRepository.remove(sourceURL: source.sourceUrl); sources = try await sourceRepository.all() }
+        do { try await trackWrite { try await sourceRepository.remove(sourceURL: source.sourceUrl); sources = try await sourceRepository.all() } }
         catch { errorMessage = error.localizedDescription }
     }
 
     func moveSources(from offsets: IndexSet, to destination: Int) async {
+        guard !offsets.isEmpty, offsets.allSatisfy(sources.indices.contains), (0...sources.count).contains(destination) else { return }
         var values = sources
         values.move(fromOffsets: offsets, toOffset: destination)
         for index in values.indices { values[index].customOrder = index }
-        do { try await sourceRepository.save(values); sources = try await sourceRepository.all() }
+        do { try await trackWrite { try await sourceRepository.save(values); sources = try await sourceRepository.all() } }
         catch { errorMessage = error.localizedDescription }
     }
 
@@ -127,22 +157,20 @@ final class RSSLibraryModel: ObservableObject {
         let url = value.sourceUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !url.isEmpty else { errorMessage = "源名称和URL不能为空"; return false }
         do {
-            var source = value; source.sourceName = name; source.sourceUrl = url
-            let original = originalURL.flatMap { key in sources.first { $0.sourceUrl == key } }
-            let encoder = JSONEncoder()
-            let oldData = try encoder.encode(original)
-            let newData = try encoder.encode(source)
-            if oldData != newData { source.lastUpdateTime = Int64(Date().timeIntervalSince1970 * 1_000) }
-            if let originalURL, originalURL != source.sourceUrl {
-                try await starRepository.updateOrigin(from: originalURL, to: source.sourceUrl)
-                try await articleRepository.updateOrigin(from: originalURL, to: source.sourceUrl)
-                try await database.deleteSourceVariables(originalURL)
+            return try await trackWrite {
+                var source = value; source.sourceName = name; source.sourceUrl = url
+                let original = originalURL.flatMap { key in sources.first { $0.sourceUrl == key } }
+                let oldData = try LibrarySnapshot.encode(original)
+                let newData = try LibrarySnapshot.encode(source)
+                if oldData != newData { source.lastUpdateTime = Int64(Date().timeIntervalSince1970 * 1_000) }
+                try await database.saveRssSource(source, replacing: originalURL)
+                if let originalURL, originalURL != source.sourceUrl {
+                    stars = try await starRepository.all()
+                    records = try await recordRepository.all()
+                }
+                sources = try await sourceRepository.all()
+                return true
             }
-            var values = sources.filter { $0.sourceUrl != originalURL && $0.sourceUrl != source.sourceUrl }
-            values.append(source)
-            try await sourceRepository.save(values)
-            sources = try await sourceRepository.all()
-            return true
         } catch { errorMessage = error.localizedDescription; return false }
     }
 
@@ -224,9 +252,11 @@ final class RSSLibraryModel: ObservableObject {
 
     func read(_ article: RssArticle) async {
         do {
-            try await recordRepository.insertIgnoringExisting(article.record())
-            records = try await recordRepository.all()
-            if let index = articles.firstIndex(of: article) { articles[index].read = true }
+            try await trackWrite {
+                try await recordRepository.insertIgnoringExisting(article.record())
+                records = try await recordRepository.all()
+                if let index = articles.firstIndex(of: article) { articles[index].read = true }
+            }
         }
         catch { errorMessage = error.localizedDescription }
     }
@@ -258,7 +288,11 @@ final class RSSLibraryModel: ObservableObject {
                     try await starRepository.save(star)
                     stars = try await starRepository.all()
                 }
-                if let index = articles.firstIndex(where: { $0.id == article.id }) { articles[index] = persisted }
+                if let index = articles.firstIndex(of: article) {
+                    // Reading and clearing history can both happen while fetching the body.
+                    persisted.read = articles[index].read
+                    articles[index] = persisted
+                }
                 return .html(content: content, baseURL: source.loadWithBaseUrl ? fetched.finalURL : nil)
             }
             return policy.mode(article: updated, source: source, resolvedContent: content)
@@ -270,50 +304,66 @@ final class RSSLibraryModel: ObservableObject {
     }
     func toggleStar(_ article: RssArticle) async {
         do {
-            if try await starRepository.star(origin: article.origin, link: article.link) != nil {
-                try await starRepository.remove(origin: article.origin, link: article.link)
-            } else { try await starRepository.save(article.star()) }
-            stars = try await starRepository.all()
+            try await trackWrite {
+                if try await starRepository.star(origin: article.origin, link: article.link) != nil {
+                    try await starRepository.remove(origin: article.origin, link: article.link)
+                } else {
+                    let current = articles.first(where: { $0.id == article.id }) ?? article
+                    try await starRepository.save(current.star())
+                }
+                stars = try await starRepository.all()
+            }
         } catch { errorMessage = error.localizedDescription }
     }
     func isStarred(_ article: RssArticle) -> Bool { stars.contains { $0.origin == article.origin && $0.link == article.link } }
 
     func removeStar(_ value: RssStar) async {
-        do { try await starRepository.remove(origin: value.origin, link: value.link); stars = try await starRepository.all() }
+        do { try await trackWrite { try await starRepository.remove(origin: value.origin, link: value.link); stars = try await starRepository.all() } }
         catch { errorMessage = error.localizedDescription }
     }
 
     func saveStar(_ value: RssStar) async {
-        do { try await starRepository.save(value); stars = try await starRepository.all() }
+        do { try await trackWrite { try await starRepository.save(value); stars = try await starRepository.all() } }
         catch { errorMessage = error.localizedDescription }
     }
 
     func clearStars() async {
-        do { try await starRepository.clear(); stars = [] }
+        do { try await trackWrite { try await starRepository.clear(); stars = [] } }
         catch { errorMessage = error.localizedDescription }
     }
 
     func clearRecords() async {
-        do { try await recordRepository.clear(); records = [] }
-        catch { errorMessage = error.localizedDescription }
+        do {
+            try await trackWrite {
+                try await recordRepository.clear()
+                records = []
+                articles = articles.map { article in
+                    var value = article
+                    value.read = false
+                    return value
+                }
+            }
+        } catch { errorMessage = error.localizedDescription }
     }
 
-    private func importRemote(_ value: String, existing: [RssSource]) async throws -> [RssSource] {
-        let withoutUA = value.hasSuffix("#requestWithoutUA")
-        let raw = withoutUA ? String(value.dropLast("#requestWithoutUA".count)) : value
-        guard let url = URL(string: raw) else { throw URLError(.badURL) }
-        var request = URLRequest(url: url)
-        if withoutUA { request.setValue("", forHTTPHeaderField: "User-Agent") }
-        let (data, response) = try await URLSessionHTTPTransport.shared.download(for: request)
-        guard (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) != false else { throw URLError(.badServerResponse) }
-        let payload = try importer.decode(data)
-        return try importer.merge(payload.sources, into: existing)
+    private func importRemote(_ value: String) async throws -> [RssSource] {
+        let input = try RuleImportInput.parse(value, kind: "rssSource")
+        guard case .remote = input else { throw URLError(.badURL) }
+        return try importer.decode(await input.documentData()).sources
     }
-    private func perform(isCurrent: () -> Bool = { true }, _ operation: () async throws -> Void) async {
+    @discardableResult
+    private func perform(isCurrent: () -> Bool = { true }, reportError: Bool = true,
+                         _ operation: () async throws -> Void) async -> String? {
         activeOperations += 1
         isWorking = true
         defer { activeOperations -= 1; isWorking = activeOperations > 0 }
-        do { try await operation() } catch { if isCurrent() { errorMessage = error.localizedDescription } }
+        do {
+            try await trackWrite(operation)
+            return nil
+        } catch {
+            if reportError, isCurrent() { errorMessage = error.localizedDescription }
+            return error.localizedDescription
+        }
     }
 }
 

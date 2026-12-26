@@ -7,8 +7,11 @@ public enum HTTPMethod: String, Codable, Sendable {
 }
 
 public struct URLTemplateContext: Sendable {
+    var explore: ExploreScriptState?
     var cancellation: RuleExecutionCancellation?
     var nestedRuleDepth = 0
+    var requestTimeout: TimeInterval?
+    var maximumResponseBytes: Int?
     public var key: String?
     public var page: Int?
     public var variables: [String: String]
@@ -45,7 +48,10 @@ public struct URLTemplateContext: Sendable {
 }
 
 public struct PreparedRequest: Sendable {
+    var explore: ExploreScriptState?
     var redirectOrigin: URL?
+    var maximumResponseBytes: Int?
+    var webViewCookies: [HTTPCookie] = []
     public var suppressesUserAgent: Bool
     public var ruleURL: String
     /// Expanded URL rule including options, for replaying a detail page that
@@ -56,7 +62,11 @@ public struct PreparedRequest: Sendable {
     public var headers: [String: String]
     public var body: Data?
     public var charset: String?
-    public var retry: Int
+    private var retries = 0
+    public var retry: Int {
+        get { retries }
+        set { retries = min(10, max(0, newValue)) }
+    }
     public var useWebView: Bool
     public var webJavaScript: String?
     /// Content-rule resource URL matcher, used only for a WebView request.
@@ -111,7 +121,6 @@ public struct PreparedRequest: Sendable {
         self.headers = headers
         self.body = body
         self.charset = charset
-        self.retry = retry
         self.useWebView = useWebView
         self.webJavaScript = webJavaScript
         self.sourceRegex = sourceRegex
@@ -128,6 +137,7 @@ public struct PreparedRequest: Sendable {
         self.book = book
         self.chapter = chapter
         self.rssArticle = rssArticle
+        self.retry = retry
     }
 
     public func urlRequest(timeout: TimeInterval = 30, handleCookies: Bool = true) -> URLRequest {
@@ -137,13 +147,16 @@ public struct PreparedRequest: Sendable {
         request.httpBody = method == .post ? body : nil
         request.httpShouldHandleCookies = handleCookies
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
-        if suppressesUserAgent || redirectOrigin != nil {
+        if suppressesUserAgent || redirectOrigin != nil || maximumResponseBytes != nil {
             let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
             if suppressesUserAgent {
                 URLProtocol.setProperty(true, forKey: "LegadoSuppressUserAgent", in: mutable)
             }
             if let redirectOrigin {
                 URLProtocol.setProperty(redirectOrigin.absoluteString, forKey: ReviewPageAddress.redirectOriginKey, in: mutable)
+            }
+            if let maximumResponseBytes {
+                URLProtocol.setProperty(maximumResponseBytes, forKey: LegadoHTTPRequestProperty.maximumResponseBytes, in: mutable)
             }
             return mutable as URLRequest
         }
@@ -153,6 +166,7 @@ public struct PreparedRequest: Sendable {
 
 public struct LegadoURLBuilder: Sendable {
     public static let defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    private static let optionsSeparatorRegex = try? NSRegularExpression(pattern: #",\s*(?=\{)"#)
 
     var rssVariableStore: RSSVariableStore
 
@@ -161,14 +175,110 @@ public struct LegadoURLBuilder: Sendable {
     public static func resolve(_ value: String, against baseURL: URL) -> String {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.lowercased().hasPrefix("javascript:") { return "" }
-        guard let pattern = try? NSRegularExpression(pattern: #",\s*(?=\{)"#),
+        func resolveAddress(_ raw: String) -> String {
+            if let resolved = URL(string: raw, relativeTo: baseURL)?.absoluteURL.absoluteString {
+                return resolved
+            }
+            var allowed = CharacterSet.urlFragmentAllowed
+            allowed.insert(charactersIn: "%")
+            if let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed),
+               let resolved = URL(string: encoded, relativeTo: baseURL)?.absoluteURL.absoluteString {
+                return resolved
+            }
+            return raw
+        }
+        guard let pattern = Self.optionsSeparatorRegex,
               let match = pattern.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
               let range = Range(match.range, in: value) else {
-            return URL(string: value, relativeTo: baseURL)?.absoluteURL.absoluteString ?? value
+            return resolveAddress(value)
         }
         let address = String(value[..<range.lowerBound])
         let options = String(value[range.lowerBound...])
-        return (URL(string: address, relativeTo: baseURL)?.absoluteURL.absoluteString ?? address) + options
+        return resolveAddress(address) + options
+    }
+
+    public func loginRequest(for source: BookSource) async throws -> URLRequest? {
+        guard let loginURL = source.loginUrl else { return nil }
+        return try await RuleExecutionWorker.run {
+            let headers = (try? BookSourceHeaderResolver().resolve(source))
+                ?? BookSourceRuntimeStore.shared.loginHeaders(sourceID: source.id)
+            let prepared = try prepare(loginURL, baseURL: URL(string: source.bookSourceUrl), defaultHeaders: headers)
+            return prepared.urlRequest(handleCookies: source.enabledCookieJar ?? true)
+        }
+    }
+
+    /// Returns the `User-Agent` to apply to interactive `WKWebView` login/browser
+    /// sessions. Preserves explicit source/user `User-Agent` overrides while
+    /// avoiding spoofing a desktop Windows Chrome UA onto an iOS WebKit engine
+    /// (which causes mobile captcha/risk-control widgets to stall).
+    public static func interactiveWebViewUserAgent(
+        requestUserAgent: String?,
+        mobileFallback: String
+    ) -> String {
+        let configuredAppUA = ApplicationSettingsStore.shared.settings.userAgent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ua = requestUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ua.isEmpty,
+           ua != defaultUserAgent || !configuredAppUA.isEmpty {
+            return ua
+        }
+        if !configuredAppUA.isEmpty {
+            return configuredAppUA
+        }
+        return mobileFallback
+    }
+
+    /// Cover addresses can carry per-image headers. Source credentials belong
+    /// to the source origin, while explicit image options belong to the image.
+    public func coverRequest(_ address: String, source: BookSource?, bookURL: String?,
+                             policy: SourceNetworkPolicy = .shared) async throws -> URLRequest {
+        let parsed = try parseOptions(address, rule: address)
+        let sourceURL = source.flatMap { URL(string: $0.id) }.flatMap(ReviewPageAddress.normalized)
+        let page = bookURL.flatMap(URL.init(string:)).flatMap(ReviewPageAddress.normalized)
+        let base = page ?? sourceURL
+        var allowed = CharacterSet.urlFragmentAllowed
+        allowed.insert(charactersIn: "%")
+        let target = URL(string: parsed.url, relativeTo: base) ?? parsed.url.addingPercentEncoding(withAllowedCharacters: allowed)
+            .flatMap { URL(string: $0, relativeTo: base) }
+        guard let target = target?.absoluteURL,
+              let url = ReviewPageAddress.normalized(target) else { throw URLError(.unsupportedURL) }
+        let sameSource = sourceURL.map { ReviewPageAddress.sameOrigin(url, $0) } == true
+        let publicHeaders = Set(["accept", "accept-language", "user-agent", "referer", "origin"])
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        if let source {
+            let headers = try await RuleExecutionWorker.run {
+                try BookSourceHeaderResolver().resolve(source, includeLoginHeader: false)
+            }
+            for (name, value) in headers where sameSource || publicHeaders.contains(name.lowercased()) {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            if sameSource {
+                for (name, value) in BookSourceRuntimeStore.shared.loginHeaders(sourceID: source.id) {
+                    request.setValue(value, forHTTPHeaderField: name)
+                }
+            }
+            if sameSource, source.enabledCookieJar == true, request.value(forHTTPHeaderField: "Cookie") == nil {
+                let cookies = await policy.cookieHeader(sourceID: source.id, url: url)
+                if !cookies.isEmpty { request.setValue(cookies, forHTTPHeaderField: "Cookie") }
+            }
+        }
+        for (name, value) in parsed.options.headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if request.value(forHTTPHeaderField: "Referer") == nil, let base = sourceURL ?? page {
+            request.setValue(URL(string: "/", relativeTo: base)?.absoluteURL.absoluteString, forHTTPHeaderField: "Referer")
+        }
+        let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+        if request.value(forHTTPHeaderField: "User-Agent") == "null" {
+            mutable.setValue(nil, forHTTPHeaderField: "User-Agent")
+            URLProtocol.setProperty(true, forKey: "LegadoSuppressUserAgent", in: mutable)
+        }
+        if request.allHTTPHeaderFields?.keys.contains(where: { !publicHeaders.contains($0.lowercased()) }) == true {
+            URLProtocol.setProperty(url.absoluteString, forKey: ReviewPageAddress.redirectOriginKey, in: mutable)
+        }
+        URLProtocol.setProperty(12 * 1_024 * 1_024, forKey: LegadoHTTPRequestProperty.maximumResponseBytes, in: mutable)
+        return ApplicationSettingsStore.shared.settings.configure(mutable as URLRequest)
     }
 
     public static func decodeLenientJSON(_ source: String, quoteUnquotedValues: Bool = false) throws -> JSONValue {
@@ -270,7 +380,7 @@ public struct LegadoURLBuilder: Sendable {
                 headers["Content-Type"] = "application/x-www-form-urlencoded; charset=\(charsetName)"
             }
         }
-        return .init(
+        var prepared = PreparedRequest(
             ruleURL: template,
             url: url,
             method: options.method,
@@ -295,6 +405,8 @@ public struct LegadoURLBuilder: Sendable {
             suppressesUserAgent: suppressesUserAgent,
             resolvedRuleURL: Self.resolve(rendered, against: baseURL ?? url)
         )
+        prepared.explore = context.explore
+        return prepared
     }
 
     private static let queryDelimiters: CharacterSet = {
@@ -357,29 +469,40 @@ public struct LegadoURLBuilder: Sendable {
         )
         var result = segments.text
         variables = segments.variables
+        context.variables = variables
         context.rssArticle = segments.rssArticle
         let inline = try NSRegularExpression(pattern: #"\{\{([\s\S]*?)\}\}"#)
-        let matches = inline.matches(in: result, range: NSRange(result.startIndex..., in: result)).reversed()
-        for match in matches {
-            guard let fullRange = Range(match.range(at: 0), in: result),
-                  let expressionRange = Range(match.range(at: 1), in: result) else { continue }
-            let expression = String(result[expressionRange])
-            let value: String
-            if let literal = context.value(for: expression) {
-                value = literal
-            } else {
-                let evaluated = try evaluateJavaScript(
-                    expression,
-                    result: .string(result),
-                    context: context,
-                    variables: variables,
-                    baseURL: baseURL
-                )
-                value = evaluated.value.stringValue
-                variables = evaluated.variables
-                context.rssArticle = evaluated.rssArticle ?? context.rssArticle
+        let matches = inline.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        if !matches.isEmpty {
+            var rendered = ""
+            rendered.reserveCapacity(result.count)
+            var cursor = result.startIndex
+            for match in matches {
+                guard let fullRange = Range(match.range(at: 0), in: result),
+                      let expressionRange = Range(match.range(at: 1), in: result) else { continue }
+                rendered += result[cursor..<fullRange.lowerBound]
+                let expression = String(result[expressionRange])
+                let value: String
+                if let literal = context.value(for: expression) {
+                    value = literal
+                } else {
+                    let evaluated = try evaluateJavaScript(
+                        expression,
+                        result: .string(result),
+                        context: context,
+                        variables: variables,
+                        baseURL: baseURL
+                    )
+                    value = evaluated.value.stringValue
+                    variables = evaluated.variables
+                    context.variables = variables
+                    context.rssArticle = evaluated.rssArticle ?? context.rssArticle
+                }
+                rendered += value
+                cursor = fullRange.upperBound
             }
-            result.replaceSubrange(fullRange, with: value)
+            rendered += result[cursor...]
+            result = rendered
         }
         if let key = context.key {
             result = result.replacingOccurrences(of: "searchKey", with: key)
@@ -396,9 +519,14 @@ public struct LegadoURLBuilder: Sendable {
             for match in pageMatches {
                 guard let fullRange = Range(match.range(at: 0), in: result),
                       let listRange = Range(match.range(at: 1), in: result) else { continue }
-                let choices = result[listRange].split(separator: ",", omittingEmptySubsequences: false)
+                let inside = result[listRange]
+                // Require a comma-separated choice list without code/JSON syntax so
+                // XML POST bodies and JS `< ... >` comparisons in options stay intact.
+                guard inside.contains(","),
+                      !inside.contains(where: { ";{}\"\'\n\r".contains($0) }) else { continue }
+                let choices = inside.split(separator: ",", omittingEmptySubsequences: false)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                guard !choices.isEmpty else { continue }
+                guard choices.count >= 2 else { continue }
                 let selected = choices[min(max(page - 1, 0), choices.count - 1)]
                 result.replaceSubrange(fullRange, with: selected)
             }
@@ -463,13 +591,16 @@ public struct LegadoURLBuilder: Sendable {
                 rssArticle: context.rssArticle
             )
         execution.cancellation = context.cancellation
+        execution.explore = context.explore
         execution.nestedRuleDepth = context.nestedRuleDepth
+        execution.requestTimeout = context.requestTimeout
+        execution.maximumResponseBytes = context.maximumResponseBytes
         return try JavaScriptRuleEvaluator(rssVariableStore: rssVariableStore).evaluate(
             script: script, result: result, executionContext: execution
         )
     }
 
-    private func splitOptions(_ value: String) -> [(url: String, options: String)] {
+    func splitOptions(_ value: String) -> [(url: String, options: String)] {
         guard let expression = try? NSRegularExpression(pattern: #"\s*,\s*(?=\{)"#) else {
             return [(value.trimmingCharacters(in: .whitespacesAndNewlines), "")]
         }

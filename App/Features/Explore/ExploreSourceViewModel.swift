@@ -6,10 +6,26 @@ import LegadoCore
 
 @MainActor
 final class ExploreSourceViewModel: ObservableObject {
-    enum State: Equatable { case idle, loading, ready, empty, failed }
+    enum State: Equatable { case idle, loading, choosingKind, ready, empty, failed }
+
+    struct KindSection {
+        var heading: ExploreKind?
+        var title: String? { heading?.title }
+        var kinds: [ExploreKind] = []
+    }
 
     let source: BookSource
-    @Published private(set) var kinds: [ExploreKind] = []
+    let pixivWebsite: PixivDiscoveryWebsite?
+    @Published private(set) var sections: [KindSection] = []
+    var kinds: [ExploreKind] { sections.flatMap(\.kinds) }
+    var hasKindMenu: Bool {
+        pixivWebsite != nil || sections.contains { $0.kinds.contains { $0.navigableURL == nil } }
+            || (kinds.count > 1 && sections.contains { $0.title != nil })
+    }
+    @Published private(set) var infoMap: [String: String] = [:]
+    @Published private(set) var isPerformingAction = false
+    @Published var toastMessage: String?
+    @Published private var viewNames: [ExploreKind: String] = [:]
     @Published private(set) var selectedKind: ExploreKind?
     @Published private(set) var books: [SearchBook] = []
     @Published private(set) var diagnostics: [RuleDiagnostic] = []
@@ -26,6 +42,7 @@ final class ExploreSourceViewModel: ObservableObject {
 
     init(source: BookSource, service: BookExploreService = .init(), demoBooks: [SearchBook]? = nil) {
         self.source = source
+        pixivWebsite = PixivDiscoveryWebsite(source: source)
         self.service = service
         self.demoBooks = demoBooks
     }
@@ -38,25 +55,111 @@ final class ExploreSourceViewModel: ObservableObject {
     }
 
     func reload() async {
+        guard !isPerformingAction else { return }
+        await loadMenu()
+    }
+
+    private func loadMenu(currentValues: [String: String]? = nil) async {
         let requestID = beginRequest()
         selectedKind = nil
-        kinds = []
+        sections = []
         books = []
         diagnostics = []
         page = 1
         canLoadMore = false
         state = .loading
 
-        let report = await service.kinds(for: source)
+        let report = await service.kinds(for: source, infoMap: currentValues)
         guard generation == requestID else { return }
         guard !Task.isCancelled else { state = .idle; return }
-        kinds = report.kinds.filter { $0.navigableURL != nil }
+        let names = await evaluateNames(for: report.kinds, infoMap: report.infoMap)
+        guard generation == requestID else { return }
+        guard !Task.isCancelled else { state = .idle; return }
+        infoMap = report.infoMap
+        viewNames = names
+        var groups = [KindSection()]
+        for kind in report.kinds {
+            if kind.controlKind != .groupHeader {
+                groups[groups.count - 1].kinds.append(kind)
+            } else if kind.type.lowercased() == "url", !kind.title.isEmpty || kind.viewName != nil {
+                groups.append(KindSection(heading: kind))
+            }
+        }
+        sections = groups.filter { !$0.kinds.isEmpty }
         diagnostics = report.diagnostics
         guard let first = kinds.first else {
             state = diagnostics.contains(where: { $0.severity == .error }) ? .failed : .empty
             return
         }
-        await select(kind: first)
+        if hasKindMenu {
+            state = .choosingKind
+        } else {
+            await select(kind: first)
+        }
+    }
+
+    // The source uses the original title as the map key even if its label changes.
+    func displayName(for kind: ExploreKind) -> String { viewNames[kind] ?? kind.title }
+
+    func submitText(for kind: ExploreKind, value: String) async {
+        guard kind.controlKind == .text else { return }
+        await performAction(for: kind, value: value)
+    }
+
+    func triggerButton(_ kind: ExploreKind) async {
+        guard kind.controlKind == .button else { return }
+        await performAction(for: kind)
+    }
+
+    func cycleToggle(_ kind: ExploreKind) async {
+        let options = kind.options
+        guard kind.controlKind == .toggle, !options.isEmpty else { return }
+        let current = infoMap[kind.title].flatMap { options.firstIndex(of: $0) } ?? -1
+        await performAction(for: kind, value: options[(current + 1) % options.count])
+    }
+
+    func selectOption(for kind: ExploreKind, value: String) async {
+        guard kind.controlKind == .select, kind.options.contains(value) else { return }
+        await performAction(for: kind, value: value)
+    }
+
+    private func performAction(for kind: ExploreKind, value: String? = nil) async {
+        guard !isPerformingAction, state == .choosingKind, kinds.contains(kind) else { return }
+        isPerformingAction = true
+        defer { isPerformingAction = false }
+        toastMessage = nil
+        let requestID = generation
+        var map = infoMap
+        if let value { map[kind.title] = value }
+        let result = await service.executeAction(for: kind, source: source, infoMap: map)
+        guard !Task.isCancelled, requestID == generation else { return }
+        infoMap = result.infoMap
+        diagnostics += result.diagnostics
+        toastMessage = result.toastMessage ?? result.diagnostics.first(where: { $0.severity == .error })?.message
+        if result.shouldRefreshExplore {
+            // save(0, false) keeps a control value local to the open menu.
+            await loadMenu(currentValues: result.infoMap)
+        } else {
+            let names = await evaluateNames(for: sections.compactMap(\.heading) + kinds, infoMap: result.infoMap)
+            guard !Task.isCancelled, requestID == generation else { return }
+            viewNames = names
+        }
+    }
+
+    private func evaluateNames(for items: [ExploreKind], infoMap: [String: String]) async -> [ExploreKind: String] {
+        var names: [ExploreKind: String] = [:]
+        for kind in items where kind.viewName != nil {
+            if Task.isCancelled { break }
+            names[kind] = await service.evaluateViewName(for: kind, source: source, infoMap: infoMap)
+        }
+        return names
+    }
+
+    func showKindMenu() {
+        _ = beginRequest()
+        selectedKind = nil
+        books = []
+        state = .choosingKind
     }
 
     func select(kind: ExploreKind) async {
@@ -76,7 +179,7 @@ final class ExploreSourceViewModel: ObservableObject {
             return
         }
 
-        let outcome = await service.explore(source: source, kind: kind, page: page)
+        let outcome = await service.explore(source: source, kind: kind, page: page, infoMap: infoMap)
         guard generation == requestID else { return }
         guard !Task.isCancelled else { state = .idle; return }
         diagnostics = outcome.diagnostics
@@ -92,7 +195,7 @@ final class ExploreSourceViewModel: ObservableObject {
         isLoadingMore = true
         let nextPage = page + 1
         let requestID = generation
-        paginationTask = Task { [service, source] in
+        paginationTask = Task { [service, source, infoMap] in
             defer {
                 // A cancelled older page must not clear a newer page's state.
                 if generation == requestID {
@@ -106,7 +209,7 @@ final class ExploreSourceViewModel: ObservableObject {
                 canLoadMore = false
                 return
             }
-            let outcome = await service.explore(source: source, kind: kind, page: nextPage)
+            let outcome = await service.explore(source: source, kind: kind, page: nextPage, infoMap: infoMap)
             guard !Task.isCancelled, generation == requestID else { return }
             diagnostics += outcome.diagnostics
             if let error = outcome.diagnostics.first(where: { $0.severity == .error }) {

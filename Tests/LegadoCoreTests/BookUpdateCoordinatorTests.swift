@@ -3,6 +3,24 @@ import Testing
 @testable import LegadoCore
 
 struct BookUpdateCoordinatorTests {
+    @Test func directoryRefreshKeepsShelfRemarkIncludingEditsDuringLoading() {
+        var original = Book(bookUrl: "book", name: "书", origin: "source")
+        original.remark = "原备注"
+        var prepared = original
+        prepared.remark = nil
+        prepared.tocUrl = "new-toc"
+        let merger = BookUpdateMerger()
+        let chapter = BookChapter(url: "1", title: "第一章", bookUrl: original.id, index: 0)
+        for text in [original.remark, "刚编辑的备注", nil] {
+            var current = original
+            current.remark = text
+            let merged = merger.applyingPreparation(original: original, current: current, prepared: prepared)
+            let result = merger.merge(book: merged, oldChapters: [], newChapters: [chapter], now: 123)
+            #expect(result.book.tocUrl == "new-toc")
+            #expect(result.book.remark == text)
+        }
+    }
+
     @Test func failedDirectorySaveKeepsPersistedProgressAndReportsFailure() async throws {
         let old = [BookChapter(url: "1", title: "第一章", bookUrl: "book", index: 0)]
         let incoming = old + [BookChapter(url: "2", title: "第二章", bookUrl: "book", index: 1)]
@@ -20,6 +38,20 @@ struct BookUpdateCoordinatorTests {
         #expect(report.addedChapterCount == 0)
         #expect(report.diagnostics.contains { $0.code == "toc.persistence" && $0.severity == .error })
         #expect(await repository.load(bookURL: "book") == old)
+    }
+
+    @Test func preparedRefreshNeverClearsAnExistingOrConcurrentlyEditedCustomCover() {
+        let merger = BookUpdateMerger()
+        var original = Book(bookUrl: "book", name: "书", origin: "source")
+        original.customCoverUrl = "data:image/jpeg;base64,existing"
+        var refreshed = original
+        refreshed.customCoverUrl = nil
+
+        #expect(merger.applyingPreparation(original: original, current: original, prepared: refreshed).customCoverUrl == original.customCoverUrl)
+
+        var editedDuringRequest = original
+        editedDuringRequest.customCoverUrl = "data:image/jpeg;base64,new"
+        #expect(merger.applyingPreparation(original: original, current: editedDuringRequest, prepared: refreshed).customCoverUrl == editedDuringRequest.customCoverUrl)
     }
 
     @Test func repeatedTitlesPreserveNearestReadingPosition() {
