@@ -8,6 +8,7 @@ reference/
 
 artifacts/
 /output/
+/book-source-audit/
 *.xcresult/
 *.ipa
 *.dSYM/
