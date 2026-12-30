@@ -213,6 +213,7 @@ struct BookDetailView: View {
                     }
                     Text(model.source.bookSourceName)
                         .font(.caption).foregroundStyle(.secondary)
+                    BookSourceAddressText(address: model.source.bookSourceUrl)
                 }
                 Spacer(minLength: 0)
             }

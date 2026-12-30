@@ -390,6 +390,7 @@ struct SourceSwitchView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                    BookSourceAddressText(address: current?.bookSourceUrl ?? model.bookOrigin)
                 }
                 Spacer(minLength: 6)
                 if model.state == .searching {
@@ -612,6 +613,7 @@ struct SourceSwitchView: View {
                     ReadingLabeledContent("当前章节", value: current)
                 }
                 ReadingLabeledContent("候选书源", value: choice.source.bookSourceName)
+                BookSourceAddressText(address: choice.source.bookSourceUrl)
                 Text(choice.report.book.durChapterTitle ?? "未命名章节").font(.headline)
                 Text(choice.report.exactChapterMatch ? "按章节标题或章号匹配，请核对章节。" : "按原目录位置估算，请核对章节。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -658,6 +660,7 @@ struct SourceSwitchView: View {
                                 .background(ReadingTheme.accentSoft.opacity(0.8), in: Capsule())
                         }
                     }
+                    BookSourceAddressText(address: source?.bookSourceUrl ?? candidate.book.origin)
                     HStack(spacing: 6) {
                         Text(candidate.book.author.isEmpty ? "作者未知" : candidate.book.author)
                             .font(.caption)
@@ -749,5 +752,18 @@ struct SourceSwitchView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(tint.opacity(0.12), in: Capsule())
+    }
+}
+
+struct BookSourceAddressText: View {
+    let address: String
+
+    var body: some View {
+        if !address.isEmpty {
+            Text(verbatim: address)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
